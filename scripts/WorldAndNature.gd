@@ -208,6 +208,12 @@ static func is_in_grass(pos: Vector3) -> bool:
 	return true
 
 
+static func is_clearing_edge(x: float, z: float) -> bool:
+	_ensure_noise()
+	var c: float = _clearing.get_noise_2d(x, z)
+	return c > 0.22 and c < 0.62
+
+
 static func grass_cover(pos: Vector3) -> float:
 	_ensure_noise()
 	if not is_in_grass(pos):
@@ -254,43 +260,18 @@ func _build_environment() -> void:
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
-	env.sdfgi_enabled = true
-	env.sdfgi_use_occlusion = true
-	env.sdfgi_bounce_feedback = 0.55
-	env.sdfgi_cascades = 4
-	env.sdfgi_min_cell_size = 0.25
-	env.sdfgi_energy = 1.15
-
 	env.ssao_enabled = true
-	env.ssao_radius = 1.4
-	env.ssao_intensity = 2.4
-	env.ssao_power = 1.6
-	env.ssao_detail = 0.6
+	env.ssao_radius = 1.1
+	env.ssao_intensity = 1.8
+	env.ssao_power = 1.5
+	env.ssao_detail = 0.5
 	env.ssao_horizon = 0.06
 
-	env.ssil_enabled = true
-	env.ssil_intensity = 0.85
-	env.ssil_radius = 6.0
-	env.ssil_sharpness = 0.95
-	env.ssil_normal_rejection = 1.0
-
-	env.ssr_enabled = true
-	env.ssr_max_steps = 64
-	env.ssr_depth_tolerance = 0.25
-	env.ssr_fade_in = 0.15
-	env.ssr_fade_out = 2.0
-
-	env.volumetric_fog_enabled = true
-	env.volumetric_fog_density = 0.017
-	env.volumetric_fog_albedo = Color(0.72, 0.79, 0.87)
-	env.volumetric_fog_emission = Color(0.0, 0.0, 0.0)
-	env.volumetric_fog_emission_energy = 0.0
-	env.volumetric_fog_length = 110.0
-	env.volumetric_fog_ambient_inject = 0.4
-	env.volumetric_fog_anisotropy = 0.74
-	env.volumetric_fog_gi_inject = 0.7
-	env.volumetric_fog_temporal_reprojection_enabled = true
-	env.volumetric_fog_temporal_reprojection_amount = 0.9
+	env.fog_enabled = true
+	env.fog_light_color = Color(0.62, 0.7, 0.78)
+	env.fog_light_energy = 1.0
+	env.fog_density = 0.006
+	env.fog_sky_affect = 0.35
 
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.tonemap_exposure = 1.0
@@ -318,16 +299,15 @@ func _build_light() -> void:
 	sun.light_color = Color(1.0, 0.97, 0.9)
 	sun.light_energy = 1.4
 	sun.shadow_enabled = true
-	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.directional_shadow_max_distance = 260.0
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	sun.directional_shadow_max_distance = 200.0
 	sun.directional_shadow_split_1 = 0.06
 	sun.directional_shadow_split_2 = 0.16
 	sun.directional_shadow_split_3 = 0.42
 	sun.directional_shadow_blend_splits = true
-	sun.light_angular_distance = 1.4
+	sun.light_angular_distance = 0.8
 	sun.shadow_bias = 0.05
 	sun.shadow_normal_bias = 1.0
-	sun.light_volumetric_fog_energy = 1.8
 	add_child(sun)
 	sun.rotation_degrees = Vector3(-38.0, 32.0, 0.0)
 
@@ -639,6 +619,100 @@ func _build_grass() -> ArrayMesh:
 	return st.commit()
 
 
+func _collect_tree_candidates() -> Array:
+	var cand: Array = []
+	var half := WORLD_SIZE * 0.5 - 14.0
+	var z := -half
+	while z <= half:
+		var x := -half
+		while x <= half:
+			var fx := x + _grass_rng.randf_range(-6.0, 6.0)
+			var fz := z + _grass_rng.randf_range(-6.0, 6.0)
+			var f: float = _forest.get_noise_2d(fx, fz)
+			var cl: float = _clearing.get_noise_2d(fx, fz)
+			if f > -0.14 and cl < 0.46:
+				var h := height_at(fx, fz)
+				var n := normal_at(fx, fz)
+				if h > WATER_LEVEL + 0.7 and h < 30.0 and n.y > 0.74 and sqrt(fx * fx + fz * fz) > 14.0:
+					cand.append([fx, fz, h, f])
+			x += 14.0
+		z += 14.0
+	if cand.size() < 640:
+		var z2 := -half
+		while z2 <= half and cand.size() < 840:
+			var x2 := -half
+			while x2 <= half and cand.size() < 840:
+				var fx2 := x2 + _grass_rng.randf_range(-5.0, 5.0)
+				var fz2 := z2 + _grass_rng.randf_range(-5.0, 5.0)
+				var f2: float = _forest.get_noise_2d(fx2, fz2)
+				var cl2: float = _clearing.get_noise_2d(fx2, fz2)
+				if f2 > -0.24 and cl2 < 0.52:
+					var h2 := height_at(fx2, fz2)
+					var n2 := normal_at(fx2, fz2)
+					if h2 > WATER_LEVEL + 0.7 and h2 < 30.0 and n2.y > 0.74 and sqrt(fx2 * fx2 + fz2 * fz2) > 14.0:
+						var dup := false
+						for c in cand:
+							var dx: float = c[0] - fx2
+							var dz: float = c[1] - fz2
+							if dx * dx + dz * dz < 36.0:
+								dup = true
+								break
+						if not dup:
+							cand.append([fx2, fz2, h2, f2])
+				x2 += 9.0
+			z2 += 9.0
+	while cand.size() > 880:
+		cand.remove_at(_grass_rng.randi_range(0, cand.size() - 1))
+	return cand
+
+
+func _collect_bush_candidates() -> Array:
+	var cand: Array = []
+	var half := WORLD_SIZE * 0.5 - 18.0
+	var z := -half
+	while z <= half:
+		var x := -half
+		while x <= half:
+			var bx := x + _grass_rng.randf_range(-3.0, 3.0)
+			var bz := z + _grass_rng.randf_range(-3.0, 3.0)
+			var bf: float = _forest.get_noise_2d(bx, bz)
+			var bcl: float = _clearing.get_noise_2d(bx, bz)
+			if bf > -0.26 and bcl < 0.52:
+				var bh := height_at(bx, bz)
+				var bn := normal_at(bx, bz)
+				if bh > WATER_LEVEL + 0.5 and bn.y > 0.66 and sqrt(bx * bx + bz * bz) > 11.0:
+					cand.append([bx, bz, bh])
+			x += 7.0
+		z += 7.0
+	if cand.size() < 700:
+		var z2 := -half
+		while z2 <= half and cand.size() < 840:
+			var x2 := -half
+			while x2 <= half and cand.size() < 840:
+				var bx2 := x2 + _grass_rng.randf_range(-2.5, 2.5)
+				var bz2 := z2 + _grass_rng.randf_range(-2.5, 2.5)
+				var bf2: float = _forest.get_noise_2d(bx2, bz2)
+				var bcl2: float = _clearing.get_noise_2d(bx2, bz2)
+				if bf2 > -0.36 and bcl2 < 0.58:
+					var bh2 := height_at(bx2, bz2)
+					var bn2 := normal_at(bx2, bz2)
+					if bh2 > WATER_LEVEL + 0.5 and bn2.y > 0.66 and sqrt(bx2 * bx2 + bz2 * bz2) > 11.0:
+						var dup := false
+						for c in cand:
+							var dx: float = c[0] - bx2
+							var dz: float = c[1] - bz2
+							if dx * dx + dz * dz < 16.0:
+								dup = true
+								break
+						if not dup:
+							cand.append([bx2, bz2, bh2])
+				x2 += 5.0
+			z2 += 5.0
+	while cand.size() > 880:
+		cand.remove_at(_grass_rng.randi_range(0, cand.size() - 1))
+	return cand
+
+
 func _build_vegetation() -> void:
 	_grass_rng.seed = 0xF00D_5EED
 	var pine_mesh := _glb_mesh(PineScene, "pine_tree")
@@ -647,64 +721,37 @@ func _build_vegetation() -> void:
 	var rock_mesh := _glb_mesh(RockScene, "rock")
 	var pine_tf: Array = []
 	var birch_tf: Array = []
-	var half := WORLD_SIZE * 0.5 - 14.0
-	var step := 24.0
-	var z := -half
-	while z <= half:
-		var x := -half
-		while x <= half:
-			var fx := x + _grass_rng.randf_range(-10.0, 10.0)
-			var fz := z + _grass_rng.randf_range(-10.0, 10.0)
-			var f: float = _forest.get_noise_2d(fx, fz)
-			var cl: float = _clearing.get_noise_2d(fx, fz)
-			if f > -0.08 and cl < 0.42:
-				var h := height_at(fx, fz)
-				var n := normal_at(fx, fz)
-				if h > WATER_LEVEL + 0.7 and h < 30.0 and n.y > 0.74:
-					var ds := sqrt(fx * fx + fz * fz)
-					if ds > 14.0:
-						var yaw := _grass_rng.randf_range(0.0, TAU)
-						var s := _grass_rng.randf_range(0.72, 1.32)
-						var sy := _grass_rng.randf_range(0.8, 1.25)
-						var b := Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(s, sy, s))
-						var xf := Transform3D(b, Vector3(fx, h - 0.1, fz))
-						if f > -0.01:
-							pine_tf.append(xf)
-							_tree_grid_add(fx, fz, h, s, 1.6, 4.2)
-						else:
-							birch_tf.append(xf)
-							_tree_grid_add(fx, fz, h, s, 1.5, 4.2)
-						_add_tree_collider(xf, s, sy)
-			x += step
-		z += step
+	for cand in _collect_tree_candidates():
+		var fx: float = cand[0]
+		var fz: float = cand[1]
+		var h: float = cand[2]
+		var f: float = cand[3]
+		var yaw := _grass_rng.randf_range(0.0, TAU)
+		var s := _grass_rng.randf_range(0.72, 1.32)
+		var sy := _grass_rng.randf_range(0.8, 1.25)
+		var b := Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(s, sy, s))
+		var xf := Transform3D(b, Vector3(fx, h - 0.1, fz))
+		if f > -0.01:
+			pine_tf.append(xf)
+			_tree_grid_add(fx, fz, h, s, 1.6, 4.2)
+		else:
+			birch_tf.append(xf)
+			_tree_grid_add(fx, fz, h, s, 1.5, 4.2)
+		_add_tree_collider(xf, s, sy)
 	_make_multimesh(pine_mesh, pine_tf, [], false)
 	_make_multimesh(birch_mesh, birch_tf, [], false)
 
 	var bush_tf: Array = []
-	var halfb := WORLD_SIZE * 0.5 - 18.0
-	var zb := -halfb
-	var bush_cap := 900
-	while zb <= halfb and bush_tf.size() < bush_cap:
-		var xb := -halfb
-		while xb <= halfb and bush_tf.size() < bush_cap:
-			var bx := xb + _grass_rng.randf_range(-4.0, 4.0)
-			var bz := zb + _grass_rng.randf_range(-4.0, 4.0)
-			var bf: float = _forest.get_noise_2d(bx, bz)
-			var bcl: float = _clearing.get_noise_2d(bx, bz)
-			if bf > -0.16 and bcl < 0.5:
-				var bh := height_at(bx, bz)
-				var bn := normal_at(bx, bz)
-				if bh > WATER_LEVEL + 0.5 and bn.y > 0.66:
-					var bds := sqrt(bx * bx + bz * bz)
-					if bds > 11.0:
-						var r := _grass_rng.randf_range(1.35, 2.35)
-						var s2 := _grass_rng.randf_range(0.75, 1.3)
-						var yaw2 := _grass_rng.randf_range(0.0, TAU)
-						var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
-						bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
-						bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
-			xb += 8.0
-		zb += 8.0
+	for cand in _collect_bush_candidates():
+		var bx: float = cand[0]
+		var bz: float = cand[1]
+		var bh: float = cand[2]
+		var r := _grass_rng.randf_range(1.35, 2.35)
+		var s2 := _grass_rng.randf_range(0.75, 1.3)
+		var yaw2 := _grass_rng.randf_range(0.0, TAU)
+		var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
+		bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
+		bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
 	_make_multimesh(bush_mesh, bush_tf, [], false)
 
 	var rock_tf: Array = []
@@ -822,7 +869,7 @@ void vertex() {
 }
 void fragment() {
 	float t = UV.y;
-	vec3 base = mix(vec3(0.1, 0.19, 0.06), vec3(0.4, 0.52, 0.17), t);
+	vec3 base = mix(vec3(0.075, 0.10, 0.04), vec3(0.33, 0.32, 0.13), t);
 	ALBEDO = base * COLOR.rgb;
 	ROUGHNESS = 0.9;
 	SPECULAR = 0.3;
@@ -835,6 +882,9 @@ void fragment() {
 	grass_mm = MultiMeshInstance3D.new()
 	grass_mm.name = "GrassCarpet"
 	grass_mm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	grass_mm.visibility_range_end = 45.0
+	grass_mm.visibility_range_end_margin = 8.0
+	grass_mm.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(grass_mm)
 	grass_ready = true
 	refill_grass(Vector3.ZERO)
@@ -1160,10 +1210,11 @@ func _tex_grass_albedo() -> ImageTexture:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
 		var blade := 0.5 + 0.5 * sin(float(x) * 1.9 + v * 9.0)
-		var g := 0.36 + v * 0.34 + v2 * 0.12 + blade * 0.1
-		var r := 0.17 + v * 0.14 + v2 * 0.05
-		var b := 0.07 + v * 0.09
-		return Color(clampf(r + blade * 0.03, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
+		var dry := maxf(0.0, v2 - 0.66) * 1.7
+		var g := 0.24 + v * 0.2 + v2 * 0.07 + blade * 0.06 + dry * 0.1
+		var r := 0.15 + v * 0.12 + v2 * 0.05 + blade * 0.02 + dry * 0.16
+		var b := 0.055 + v * 0.055 + dry * 0.02
+		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
@@ -1331,10 +1382,9 @@ func _update_time(delta: float) -> void:
 	sky_mat.ground_bottom_color = Color(0.04, 0.05, 0.04).lerp(Color(0.11, 0.13, 0.1), day_f)
 	sky_mat.ground_horizon_color = Color(0.05, 0.06, 0.06).lerp(Color(0.4, 0.46, 0.42), day_f)
 
-	env.volumetric_fog_density = 0.011 + warmth * 0.02 + (1.0 - day_f) * 0.005
-	env.volumetric_fog_albedo = Color(0.4, 0.46, 0.56).lerp(Color(0.75, 0.78, 0.82), day_f)
-	env.volumetric_fog_albedo = env.volumetric_fog_albedo.lerp(Color(0.9, 0.62, 0.4), warmth * 0.5)
-	env.volumetric_fog_emission_energy = (1.0 - day_f) * 0.06
+	env.fog_density = 0.005 + warmth * 0.004 + (1.0 - day_f) * 0.002
+	env.fog_light_color = Color(0.5, 0.56, 0.64).lerp(Color(0.7, 0.74, 0.78), day_f)
+	env.fog_light_color = env.fog_light_color.lerp(Color(0.85, 0.6, 0.42), warmth * 0.5)
 
 	env.adjustment_saturation = 1.06 + warmth * 0.08
 	env.glow_intensity = 0.45 + (1.0 - day_f) * 0.5
