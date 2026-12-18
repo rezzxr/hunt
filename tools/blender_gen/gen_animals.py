@@ -1,6 +1,10 @@
 #!/usr/bin/env python3
-"""Олень и кабан: скелет, автоскиннинг, клипы Idle/Walk/Run/Death → deer.glb, boar.glb.
+"""Олень и кабан: SKIN+SUBSURF органическое тело, скелет, автоскиннинг, клипы → deer.glb, boar.glb.
 
+Единый бесшовный меш: bmesh-граф из вершин/рёбер (позвоночник, грудная клетка, таз, шея,
+череп, морда, уши, 4 суставчатые ноги с коленями и копытами) → модификатор SKIN c
+анатомическими радиусами через skin_vertices[i].radius → SKIN+SUBSURF применённые →
+shade_smooth. Рога (олень) и клыки (кабан) — отдельные ветвистые skin-графы с сужением.
 Ось модели: +Y вперёд (после экспорта glTF → Godot -Z), +Z вверх, X вбок.
 """
 import math
@@ -13,9 +17,9 @@ import bpy
 import bmesh
 from mathutils import Vector
 
-from bg_common import (MODELS_DIR, add_box, add_cone, add_cylinder, add_sphere, assign_material,
+from bg_common import (MODELS_DIR, add_box, add_sphere, apply_modifiers, assign_material,
                        bake_color, clean_scene, export_glb, join_objects, new_object,
-                       proc_material, shade_auto, smart_uv)
+                       proc_material, shade_smooth, smart_uv)
 
 DEER_BONES: list = [
     ("root", (0.0, -0.12, 0.70), (0.0, -0.08, 0.76), None),
@@ -60,130 +64,259 @@ BOAR_BONES: list = [
 ]
 
 
-def _seg(bones: dict, name: str) -> tuple:
-    head, tail = bones[name]
-    return Vector(head), Vector(tail)
-
-
-def _add_part(parts: list, bm, mat, name: str) -> None:
+def _skin_object(name: str, nodes: list, edges: list, mat, root: int = 0,
+                 subsurf: int = 2) -> bpy.types.Object:
+    """Единый бесшовный меш: граф (координата, (rx, ry)) → SKIN → SUBSURF → smooth."""
+    bm = bmesh.new()
+    verts = [bm.verts.new(co) for co, _r in nodes]
+    bm.verts.index_update()
+    for i, j in edges:
+        bm.edges.new((verts[i], verts[j]))
     ob = new_object(name, bm)
-    shade_auto(ob)
+    mod = ob.modifiers.new("Skin", "SKIN")
+    if not ob.data.skin_vertices:
+        ob.modifiers.remove(mod)
+        bpy.ops.object.select_all(action="DESELECT")
+        ob.select_set(True)
+        bpy.context.view_layer.objects.active = ob
+        bpy.ops.object.modifier_add(type="SKIN")
+    skin = ob.data.skin_vertices[0]
+    for idx, _pair in enumerate(nodes):
+        sv = skin.data[idx]
+        sv.radius = (nodes[idx][1][0], nodes[idx][1][1])
+        sv.use_root = (idx == root)
+    sub = ob.modifiers.new("Subsurf", "SUBSURF")
+    sub.levels = subsurf
+    sub.render_levels = subsurf
+    apply_modifiers(ob)
+    shade_smooth(ob)
     assign_material(ob, mat)
-    parts.append(ob)
+    return ob
 
 
-def _leg_geometry(parts: list, bones: dict, kind: str, mat, dark) -> None:
-    for prefix in ("legFL", "legFR", "legBL", "legBR"):
-        hu, tu = _seg(bones, f"{prefix}_u")
-        hl, tl = _seg(bones, f"{prefix}_l")
-        hf, tf = _seg(bones, f"{prefix}_f")
-        if kind == "deer":
-            r0, r1, r2, r3 = 0.058, 0.042, 0.04, 0.028
-        else:
-            r0, r1, r2, r3 = 0.075, 0.055, 0.05, 0.034
-        bm = bmesh.new()
-        add_cylinder(bm, hu, tu, r0, r1, segs=10)
-        _add_part(parts, bm, mat, f"{prefix}_upper")
-        bm = bmesh.new()
-        add_cylinder(bm, hl, tl, r2, r3, segs=10)
-        _add_part(parts, bm, mat, f"{prefix}_lower")
-        bm = bmesh.new()
-        w: float = r3 * 1.7
-        add_box(bm, (tf.x, tf.y + 0.015, 0.024), (w, w * 1.7, 0.05))
-        _add_part(parts, bm, dark, f"{prefix}_hoof")
+def _dark_part(name: str, mat, kind: str, pos, size) -> bpy.types.Object:
+    bm = bmesh.new()
+    if kind == "sphere":
+        add_sphere(bm, pos, size, segments=10, rings=7)
+    else:
+        add_box(bm, pos, size)
+    ob = new_object(name, bm)
+    shade_smooth(ob)
+    assign_material(ob, mat)
+    return ob
 
 
-def build_deer_mesh(bones_map: dict):
+def _deer_graph() -> tuple:
+    n: list = []
+    e: list = []
+
+    def add(co, r) -> int:
+        n.append((co, r))
+        return len(n) - 1
+
+    def link(a: int, b: int) -> None:
+        e.append((a, b))
+
+    # позвоночник: румп → таз → спина → грудь → холка → шея → череп → морда → нос
+    sp = [
+        add((0.0, -0.15, 0.715), (0.150, 0.150)),
+        add((0.0, -0.04, 0.750), (0.160, 0.155)),
+        add((0.0, 0.14, 0.765), (0.170, 0.165)),
+        add((0.0, 0.33, 0.780), (0.175, 0.170)),
+        add((0.0, 0.52, 0.790), (0.190, 0.175)),
+        add((0.0, 0.65, 0.845), (0.140, 0.140)),
+        add((0.0, 0.78, 0.975), (0.100, 0.105)),
+        add((0.0, 0.90, 1.095), (0.085, 0.090)),
+        add((0.0, 1.04, 1.205), (0.082, 0.080)),
+        add((0.0, 1.17, 1.135), (0.050, 0.050)),
+        add((0.0, 1.255, 1.075), (0.030, 0.028)),
+    ]
+    for a, b in zip(sp, sp[1:]):
+        link(a, b)
+    # плечи и таз (широкая грудь)
+    shL = add((0.085, 0.45, 0.745), (0.058, 0.065))
+    shR = add((-0.085, 0.45, 0.745), (0.058, 0.065))
+    hpL = add((0.080, -0.115, 0.735), (0.060, 0.068))
+    hpR = add((-0.080, -0.115, 0.735), (0.060, 0.068))
+    link(sp[4], shL)
+    link(sp[4], shR)
+    link(sp[1], hpL)
+    link(sp[1], hpR)
+    # 4 суставчатые ноги: бедро/колено/пастушья кость/копыто
+    legs = [
+        (shL, (0.13, 0.42, 0.68), (0.14, 0.50, 0.38), (0.14, 0.44, 0.10), (0.14, 0.50, 0.005)),
+        (shR, (-0.13, 0.42, 0.68), (-0.14, 0.50, 0.38), (-0.14, 0.44, 0.10), (-0.14, 0.50, 0.005)),
+        (hpL, (0.12, -0.16, 0.68), (0.13, -0.26, 0.40), (0.13, -0.20, 0.10), (0.13, -0.14, 0.005)),
+        (hpR, (-0.12, -0.16, 0.68), (-0.13, -0.26, 0.40), (-0.13, -0.20, 0.10), (-0.13, -0.14, 0.005)),
+    ]
+    hoof_pos: list = []
+    for attach, p1, p2, p3, p4 in legs:
+        a = add(p1, (0.056, 0.060))
+        b = add(p2, (0.040, 0.043))
+        c = add(p3, (0.030, 0.032))
+        d = add(p4, (0.026, 0.026))
+        link(attach, a)
+        link(a, b)
+        link(b, c)
+        link(c, d)
+        hoof_pos.append(p4)
+    # уши
+    for s in (1.0, -1.0):
+        e0 = add((s * 0.052, 1.005, 1.265), (0.030, 0.026))
+        e1 = add((s * 0.115, 0.975, 1.400), (0.007, 0.006))
+        link(sp[8], e0)
+        link(e0, e1)
+    # хвост
+    t1 = add((0.0, -0.27, 0.60), (0.030, 0.028))
+    t2 = add((0.0, -0.315, 0.515), (0.011, 0.010))
+    link(sp[0], t1)
+    link(t1, t2)
+    return n, e, sp, hoof_pos
+
+
+def _antler_graph(s: float) -> tuple:
+    n: list = []
+    e: list = []
+
+    def add(co, r) -> int:
+        n.append((co, r))
+        return len(n) - 1
+
+    b0 = add((s * 0.040, 1.070, 1.260), (0.020, 0.018))
+    b1 = add((s * 0.095, 0.905, 1.450), (0.016, 0.014))
+    b2 = add((s * 0.145, 0.865, 1.620), (0.011, 0.010))
+    b3 = add((s * 0.185, 0.900, 1.750), (0.005, 0.005))
+    e += [(b0, b1), (b1, b2), (b2, b3)]
+    t0a = add((s * 0.065, 1.155, 1.345), (0.010, 0.009))
+    t0b = add((s * 0.075, 1.225, 1.415), (0.004, 0.004))
+    e += [(b0, t0a), (t0a, t0b)]
+    t1a = add((s * 0.125, 1.015, 1.565), (0.009, 0.008))
+    t1b = add((s * 0.145, 1.075, 1.650), (0.004, 0.004))
+    e += [(b1, t1a), (t1a, t1b)]
+    t2a = add((s * 0.165, 0.955, 1.700), (0.008, 0.007))
+    t2b = add((s * 0.185, 1.000, 1.780), (0.004, 0.004))
+    e += [(b2, t2a), (t2a, t2b)]
+    return n, e
+
+
+def build_deer_mesh() -> bpy.types.Object:
     hide = proc_material("deer_hide", (0.44, 0.29, 0.15), (0.62, 0.46, 0.27), rough=0.9, noise_scale=7.0)
     dark = proc_material("deer_dark", (0.05, 0.04, 0.035), (0.11, 0.1, 0.09), rough=0.55, noise_scale=9.0)
     antler = proc_material("deer_antler", (0.68, 0.62, 0.48), (0.5, 0.44, 0.33), rough=0.62, noise_scale=6.0)
-    parts = []
-    for center, scale, name in (
-            ((0.0, 0.24, 0.74), (0.21, 0.5, 0.27), "torso"),
-            ((0.0, 0.58, 0.75), (0.2, 0.26, 0.27), "chest"),
-            ((0.0, -0.14, 0.73), (0.2, 0.24, 0.26), "rump")):
-        bm = bmesh.new()
-        add_sphere(bm, center, scale, segments=20, rings=12)
-        _add_part(parts, bm, hide, name)
-    bm = bmesh.new()
-    add_cylinder(bm, (0.0, 0.64, 0.80), (0.0, 0.93, 1.11), 0.1, 0.075, segs=12)
-    _add_part(parts, bm, hide, "neck")
-    bm = bmesh.new()
-    add_sphere(bm, (0.0, 1.0, 1.18), (0.085, 0.13, 0.095), segments=16, rings=10)
-    _add_part(parts, bm, hide, "head")
-    bm = bmesh.new()
-    add_cylinder(bm, (0.0, 1.06, 1.14), (0.0, 1.25, 1.05), 0.055, 0.033, segs=10)
-    _add_part(parts, bm, hide, "muzzle")
-    bm = bmesh.new()
-    add_sphere(bm, (0.0, 1.26, 1.045), (0.036, 0.03, 0.033), segments=10, rings=6)
-    _add_part(parts, bm, dark, "nose")
-    for side in (1.0, -1.0):
-        bm = bmesh.new()
-        add_cone(bm, (side * 0.06, 0.96, 1.26), (side * 0.14, 0.93, 1.42), 0.045, segs=8)
-        _add_part(parts, bm, hide, f"ear_{side}")
-        bm = bmesh.new()
-        add_sphere(bm, (side * 0.072, 1.05, 1.21), (0.022, 0.02, 0.022), segments=8, rings=6)
-        _add_part(parts, bm, dark, f"eye_{side}")
-        bm = bmesh.new()
-        add_cylinder(bm, (side * 0.045, 0.97, 1.25), (side * 0.17, 0.82, 1.62), 0.024, 0.011, segs=8)
-        _add_part(parts, bm, antler, f"antler_beam_{side}")
-        for t_idx, (p0, p1) in enumerate((
-                ((side * 0.09, 0.93, 1.36), (side * 0.13, 1.05, 1.53)),
-                ((side * 0.12, 0.88, 1.47), (side * 0.18, 0.99, 1.64)),
-                ((side * 0.15, 0.84, 1.56), (side * 0.22, 0.92, 1.73)))):
-            bm = bmesh.new()
-            add_cylinder(bm, p0, p1, 0.012, 0.005, segs=6)
-            _add_part(parts, bm, antler, f"antler_tine_{side}_{t_idx}")
-    _leg_geometry(parts, bones_map, "deer", hide, dark)
-    bm = bmesh.new()
-    add_sphere(bm, (0.0, -0.2, 0.68), (0.05, 0.09, 0.06), segments=12, rings=8)
-    _add_part(parts, bm, hide, "tail")
+    nodes, edges, _sp, hoof_pos = _deer_graph()
+    parts = [_skin_object("deer_body", nodes, edges, hide)]
+    for s in (1.0, -1.0):
+        an, ae = _antler_graph(s)
+        parts.append(_skin_object(f"deer_antler_{s}", an, ae, antler))
+    for i, hp in enumerate(hoof_pos):
+        parts.append(_dark_part(f"deer_hoof{i}", dark, "box",
+                                (hp[0], hp[1] + 0.012, 0.026), (0.048, 0.075, 0.05)))
+    parts.append(_dark_part("deer_nose", dark, "sphere", (0.0, 1.275, 1.060), (0.032, 0.028, 0.028)))
+    for s in (1.0, -1.0):
+        parts.append(_dark_part(f"deer_eye_{s}", dark, "sphere",
+                                (s * 0.062, 1.055, 1.225), (0.021, 0.021, 0.021)))
     return join_objects(parts, "deer")
 
 
-def build_boar_mesh(bones_map: dict):
+def _boar_graph() -> tuple:
+    n: list = []
+    e: list = []
+
+    def add(co, r) -> int:
+        n.append((co, r))
+        return len(n) - 1
+
+    def link(a: int, b: int) -> None:
+        e.append((a, b))
+
+    sp = [
+        add((0.0, -0.17, 0.545), (0.165, 0.155)),
+        add((0.0, -0.04, 0.560), (0.180, 0.165)),
+        add((0.0, 0.13, 0.565), (0.195, 0.175)),
+        add((0.0, 0.31, 0.560), (0.205, 0.185)),
+        add((0.0, 0.48, 0.550), (0.215, 0.195)),
+        add((0.0, 0.61, 0.545), (0.165, 0.155)),
+        add((0.0, 0.73, 0.525), (0.140, 0.135)),
+        add((0.0, 0.86, 0.495), (0.120, 0.115)),
+        add((0.0, 0.99, 0.445), (0.078, 0.072)),
+        add((0.0, 1.085, 0.410), (0.058, 0.052)),
+    ]
+    for a, b in zip(sp, sp[1:]):
+        link(a, b)
+    shL = add((0.10, 0.40, 0.530), (0.075, 0.080))
+    shR = add((-0.10, 0.40, 0.530), (0.075, 0.080))
+    hpL = add((0.095, -0.13, 0.535), (0.075, 0.080))
+    hpR = add((-0.095, -0.13, 0.535), (0.075, 0.080))
+    link(sp[4], shL)
+    link(sp[4], shR)
+    link(sp[1], hpL)
+    link(sp[1], hpR)
+    legs = [
+        (shL, (0.15, 0.36, 0.50), (0.16, 0.42, 0.27), (0.16, 0.38, 0.10), (0.16, 0.43, 0.005)),
+        (shR, (-0.15, 0.36, 0.50), (-0.16, 0.42, 0.27), (-0.16, 0.38, 0.10), (-0.16, 0.43, 0.005)),
+        (hpL, (0.14, -0.18, 0.50), (0.15, -0.28, 0.28), (0.15, -0.22, 0.10), (0.15, -0.17, 0.005)),
+        (hpR, (-0.14, -0.18, 0.50), (-0.15, -0.28, 0.28), (-0.15, -0.22, 0.10), (-0.15, -0.17, 0.005)),
+    ]
+    hoof_pos: list = []
+    for attach, p1, p2, p3, p4 in legs:
+        a = add(p1, (0.068, 0.072))
+        b = add(p2, (0.048, 0.050))
+        c = add(p3, (0.037, 0.038))
+        d = add(p4, (0.033, 0.033))
+        link(attach, a)
+        link(a, b)
+        link(b, c)
+        link(c, d)
+        hoof_pos.append(p4)
+    # грива: вертикальные шипы вдоль спины (врезаны в кожу, читается гребень)
+    spine_y = (-0.17, -0.04, 0.13, 0.31, 0.48, 0.61, 0.73, 0.86, 0.99, 1.085)
+    for y, zsp in ((-0.06, 0.558), (0.06, 0.563), (0.18, 0.566), (0.30, 0.562), (0.42, 0.553)):
+        base = add((0.0, y, zsp), (0.030, 0.030))
+        tip = add((0.0, y, zsp + 0.235), (0.006, 0.006))
+        near = min(range(len(sp)), key=lambda i: abs(spine_y[i] - y))
+        link(sp[near], base)
+        link(base, tip)
+    # уши
+    for s in (1.0, -1.0):
+        e0 = add((s * 0.075, 0.845, 0.565), (0.040, 0.034))
+        e1 = add((s * 0.125, 0.800, 0.675), (0.010, 0.008))
+        link(sp[7], e0)
+        link(e0, e1)
+    # хвост
+    t1 = add((0.0, -0.29, 0.505), (0.020, 0.018))
+    t2 = add((0.0, -0.335, 0.475), (0.008, 0.007))
+    link(sp[0], t1)
+    link(t1, t2)
+    return n, e, hoof_pos
+
+
+def _tusk_graph(s: float) -> tuple:
+    n: list = []
+    e: list = []
+    k0 = ((s * 0.052, 1.045, 0.415), (0.015, 0.014))
+    k1 = ((s * 0.075, 1.100, 0.465), (0.009, 0.008))
+    k2 = ((s * 0.085, 1.125, 0.525), (0.004, 0.004))
+    n = [k0, k1, k2]
+    e = [(0, 1), (1, 2)]
+    return n, e
+
+
+def build_boar_mesh() -> bpy.types.Object:
     hide = proc_material("boar_hide", (0.15, 0.11, 0.08), (0.3, 0.23, 0.17), rough=0.92, noise_scale=8.0)
     dark = proc_material("boar_dark", (0.04, 0.035, 0.03), (0.09, 0.08, 0.07), rough=0.5, noise_scale=9.0)
     tusk = proc_material("boar_tusk", (0.88, 0.86, 0.78), (0.7, 0.66, 0.55), rough=0.35, noise_scale=5.0)
-    parts = []
-    for center, scale, name in (
-            ((0.0, 0.2, 0.55), (0.24, 0.5, 0.26), "torso"),
-            ((0.0, 0.5, 0.55), (0.23, 0.26, 0.25), "chest"),
-            ((0.0, -0.14, 0.54), (0.23, 0.24, 0.25), "rump")):
-        bm = bmesh.new()
-        add_sphere(bm, center, scale, segments=20, rings=12)
-        _add_part(parts, bm, hide, name)
-    bm = bmesh.new()
-    add_cylinder(bm, (0.0, 0.55, 0.55), (0.0, 0.78, 0.5), 0.14, 0.11, segs=12)
-    _add_part(parts, bm, hide, "neck")
-    bm = bmesh.new()
-    add_sphere(bm, (0.0, 0.84, 0.49), (0.11, 0.15, 0.11), segments=16, rings=10)
-    _add_part(parts, bm, hide, "head")
-    bm = bmesh.new()
-    add_cylinder(bm, (0.0, 0.94, 0.45), (0.0, 1.1, 0.4), 0.07, 0.05, segs=10)
-    _add_part(parts, bm, hide, "snout")
-    bm = bmesh.new()
-    add_sphere(bm, (0.0, 1.11, 0.395), (0.05, 0.03, 0.045), segments=10, rings=6)
-    _add_part(parts, bm, dark, "nose")
-    for side in (1.0, -1.0):
-        bm = bmesh.new()
-        add_cone(bm, (side * 0.08, 0.8, 0.6), (side * 0.13, 0.76, 0.73), 0.04, segs=8)
-        _add_part(parts, bm, hide, f"ear_{side}")
-        bm = bmesh.new()
-        add_sphere(bm, (side * 0.09, 0.87, 0.55), (0.018, 0.016, 0.018), segments=8, rings=6)
-        _add_part(parts, bm, dark, f"eye_{side}")
-        bm = bmesh.new()
-        add_cone(bm, (side * 0.06, 1.0, 0.4), (side * 0.12, 1.1, 0.52), 0.016, segs=6)
-        _add_part(parts, bm, tusk, f"tusk_{side}")
-    for idx in range(7):
-        y: float = -0.12 + idx * 0.11
-        bm = bmesh.new()
-        add_box(bm, (0.0, y, 0.8 if idx < 4 else 0.78), (0.022, 0.05, 0.09))
-        _add_part(parts, bm, dark, f"crest{idx}")
-    _leg_geometry(parts, bones_map, "boar", hide, dark)
-    bm = bmesh.new()
-    add_cylinder(bm, (0.0, -0.17, 0.57), (0.0, -0.3, 0.5), 0.026, 0.012, segs=8)
-    _add_part(parts, bm, hide, "tail")
+    nodes, edges, hoof_pos = _boar_graph()
+    parts = [_skin_object("boar_body", nodes, edges, hide)]
+    for s in (1.0, -1.0):
+        tn, te = _tusk_graph(s)
+        parts.append(_skin_object(f"boar_tusk_{s}", tn, te, tusk, subsurf=2))
+    for i, hp in enumerate(hoof_pos):
+        parts.append(_dark_part(f"boar_hoof{i}", dark, "box",
+                                (hp[0], hp[1] + 0.012, 0.026), (0.055, 0.07, 0.05)))
+    parts.append(_dark_part("boar_nose", dark, "sphere", (0.0, 1.105, 0.400), (0.05, 0.03, 0.038)))
+    for s in (1.0, -1.0):
+        parts.append(_dark_part(f"boar_eye_{s}", dark, "sphere",
+                                (s * 0.100, 0.880, 0.535), (0.018, 0.018, 0.018)))
     return join_objects(parts, "boar")
 
 
@@ -391,11 +524,10 @@ def clip_death(arm) -> None:
 def gen_animal(kind: str) -> str:
     clean_scene()
     bone_specs: list = DEER_BONES if kind == "deer" else BOAR_BONES
-    bones_map: dict = {name: (head, tail) for name, head, tail, _ in bone_specs}
     if kind == "deer":
-        mesh_ob = build_deer_mesh(bones_map)
+        mesh_ob = build_deer_mesh()
     else:
-        mesh_ob = build_boar_mesh(bones_map)
+        mesh_ob = build_boar_mesh()
     arm = make_armature(f"{kind}_armature", bone_specs)
     auto_skin(mesh_ob, arm)
     smart_uv(mesh_ob, angle_deg=64.0, margin=0.02)

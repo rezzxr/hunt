@@ -68,7 +68,7 @@ class HuntingHUD:
 		var cx := W * 0.5
 
 		# ---------- компас ----------
-		var fwd := -cam.global_transform.basis.z
+		var fwd: Vector3 = -cam.global_transform.basis.z
 		var heading := rad_to_deg(atan2(fwd.x, -fwd.z))
 		heading = wrapf(heading, 0.0, 360.0)
 		var comp_y := 34.0

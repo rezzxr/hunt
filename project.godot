@@ -13,7 +13,7 @@ config_version=5
 config/name="Hunt: Open World"
 config/description="Фотореалистичная охота в открытом мире: процедурный лес, баллистика, ИИ зверя."
 run/main_scene="res://Main.tscn"
-config/features=PackedStringArray("4.2", "Forward Plus")
+config/features=PackedStringArray("4.7", "Forward Plus")
 config/icon="res://icon.svg"
 
 [display]
@@ -25,8 +25,8 @@ window/vsync/vsync_mode=1
 
 [lights_and_shadows]
 
-directional_shadow/size=4096
-directional_shadow/soft_shadow_filter_quality=3
+directional_shadow/size=2048
+directional_shadow/soft_shadow_filter_quality=2
 
 [layer_names]
 
@@ -45,7 +45,7 @@ common/physics_ticks_per_second=60
 
 renderer/rendering_method="forward_plus"
 renderer/rendering_method.mobile="forward_plus"
-anti_aliasing/quality/msaa_3d=2
+anti_aliasing/quality/msaa_3d=1
 anti_aliasing/quality/screen_space_aa=1
 scaling_3d/mode=1
 environment/defaults/default_clear_color=Color(0.16, 0.24, 0.32, 1)

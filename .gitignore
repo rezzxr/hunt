@@ -26,3 +26,6 @@ mono_crash.*.json
 
 # генераторы Blender
 __pycache__/
+
+# артефакты запекания (текстуры встроены в GLB)
+assets/models/*.png

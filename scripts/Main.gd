@@ -61,13 +61,24 @@ func _process(delta: float) -> void:
 
 func _spawn_animals() -> void:
 	for i in DEER_COUNT:
-		_spawn_animal("deer")
+		_spawn_animal("deer", i < 5)
 	for i in BOAR_COUNT:
-		_spawn_animal("boar")
+		_spawn_animal("boar", i < 2)
 
 
-func _spawn_animal(type: String) -> void:
-	var pos := _pick_spawn_point()
+func _spawn_animal(type: String, want_visible: bool) -> void:
+	var pos := Vector3.INF
+	var yaw := rng.randf_range(0.0, TAU)
+	if want_visible:
+		var vis := _pick_visible_spawn_point()
+		if vis != Vector3.INF:
+			pos = vis
+			var d := _player_eye() - pos
+			d.y = 0.0
+			if d.length_squared() > 0.04:
+				yaw = atan2(-d.x, -d.z)
+	if pos == Vector3.INF:
+		pos = _pick_spawn_point()
 	if pos == Vector3.INF:
 		return
 	var animal := AnimalScript.new()
@@ -75,11 +86,44 @@ func _spawn_animal(type: String) -> void:
 	animal.animal_type = type
 	animal.setup(world, controller)
 	animal.position = pos
-	animal.rotation.y = rng.randf_range(0.0, TAU)
+	animal.rotation.y = yaw
 	add_child(animal)
 	animal.died.connect(_on_animal_died)
 	animal.wounded.connect(_on_animal_wounded)
 	animals.append(animal)
+
+
+func _player_eye() -> Vector3:
+	if controller != null and controller.camera != null:
+		return controller.camera.global_position
+	return Vector3(0.0, WorldScript.height_at(0.0, 0.0) + 1.62, 0.0)
+
+
+func _los_clear(from: Vector3, to: Vector3) -> bool:
+	var q := PhysicsRayQueryParameters3D.create(from, to, 1)
+	var hit: Dictionary = get_world_3d().direct_space_state.intersect_ray(q)
+	return hit.is_empty()
+
+
+func _pick_visible_spawn_point() -> Vector3:
+	var eye := _player_eye()
+	for attempt in 96:
+		var ang := rng.randf_range(0.0, TAU)
+		var dist := rng.randf_range(40.0, 120.0)
+		var x := cos(ang) * dist
+		var z := sin(ang) * dist
+		var h: float = WorldScript.height_at(x, z)
+		if h < WorldScript.WATER_LEVEL + 0.8:
+			continue
+		var n: Vector3 = WorldScript.normal_at(x, z)
+		if n.y < 0.74:
+			continue
+		if not WorldScript.is_clearing_edge(x, z):
+			continue
+		var head := Vector3(x, h + 1.4, z)
+		if _los_clear(head, eye):
+			return Vector3(x, h + 0.06, z)
+	return Vector3.INF
 
 
 func _pick_spawn_point() -> Vector3:

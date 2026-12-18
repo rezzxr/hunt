@@ -9,9 +9,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import bpy
 import bmesh
 
-from bg_common import (MODELS_DIR, add_box, add_cylinder, add_sphere, assign_material, bake_color,
-                       clean_scene, export_glb, join_objects, new_object, proc_material, shade_auto,
-                       smart_uv)
+from bg_common import (MODELS_DIR, add_box, add_cylinder, add_sphere, apply_modifiers,
+                       assign_material, bake_color, clean_scene, export_glb, join_objects,
+                       new_object, proc_material, shade_auto, smart_uv)
 
 
 def main() -> None:
@@ -50,12 +50,19 @@ def main() -> None:
     cyl((0.0, 0.27, 0.004), (0.0, 0.56, 0.004), 0.015, segs=16, mat=steel_dark, name="barrel")
     cyl((0.0, 0.56, 0.004), (0.0, 0.62, 0.004), 0.023, segs=16, mat=steel, name="brake")
     cyl((0.0, 0.615, 0.004), (0.0, 0.625, 0.004), 0.012, segs=12, mat=steel_dark, name="bore")
-    # прицельные приспособления
+    # прицельные приспособления: рамка целика, ramps мушки
     box((0.0, 0.5, 0.045), (0.008, 0.02, 0.05), mat=steel_dark, name="fsight")
+    box((0.0, 0.47, 0.03), (0.014, 0.055, 0.018), mat=steel_dark, name="fsight_ramp")
     box((0.0, -0.1, 0.058), (0.02, 0.03, 0.026), mat=steel_dark, name="rsight")
-    # приклад и тыльная часть
+    box((0.0, -0.1, 0.072), (0.026, 0.05, 0.012), mat=steel_dark, name="rsight_base")
+    # казённик — чёткое расширение ствола у ствольной коробки
+    cyl((0.0, 0.235, 0.004), (0.0, 0.27, 0.004), 0.02, 0.016, segs=16, mat=steel, name="chamber")
+    # приклад: ложо, цевьё под стволом и comb — чёткая геометрия
     box((0.0, -0.31, -0.018), (0.036, 0.3, 0.088), rot=(math.radians(-5.0), 0.0, 0.0),
         mat=wood, name="stock")
+    box((0.0, -0.27, 0.036), (0.034, 0.2, 0.032), rot=(math.radians(-5.0), 0.0, 0.0),
+        mat=wood, name="comb")
+    box((0.0, 0.3, -0.028), (0.036, 0.3, 0.052), mat=wood, name="forend")
     box((0.0, -0.47, -0.033), (0.04, 0.024, 0.115), rot=(math.radians(-5.0), 0.0, 0.0),
         mat=rubber, name="buttpad")
     # пистолетная рукоять, спусковая скоба, крючок
@@ -95,6 +102,13 @@ def main() -> None:
     box((0.024, 0.15, 0.108), (0.03, 0.03, 0.016), mat=steel, name="turret_side")
 
     rifle = join_objects(parts, "rifle")
+    # фаски по острым рёбрам — чёткий силуэт ложа, ствола и прицела
+    bev = rifle.modifiers.new("Bevel", "BEVEL")
+    bev.width = 0.0015
+    bev.segments = 2
+    bev.limit_method = "ANGLE"
+    bev.angle_limit = math.radians(42.0)
+    apply_modifiers(rifle)
     bolt = join_objects(bolt_parts, "rifle_bolt")
     brass = proc_material("rifle_brass", (0.83, 0.58, 0.24), (0.66, 0.44, 0.16), rough=0.3,
                           metal=1.0, noise_scale=9.0)

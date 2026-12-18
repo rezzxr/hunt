@@ -12,7 +12,7 @@ const BulletScript := preload("res://scripts/Bullet3D.gd")
 const RifleScene := preload("res://assets/models/rifle.glb")
 
 const BASE_FOV := 76.0
-const SCOPE_FOV := 13.0
+const SCOPE_FOV := 16.0
 const MAG_SIZE := 5
 const BOLT_TIME := 0.92
 const RELOAD_TIME := 2.15
@@ -116,6 +116,11 @@ func _update_aim(delta: float) -> void:
 		camera.fov = lerpf(BASE_FOV, SCOPE_FOV, aim_blend)
 	if scope_overlay != null:
 		scope_overlay.visible = aim_blend > 0.02
+	var vm_off := aim_blend > 0.5
+	if body_mesh != null:
+		body_mesh.visible = not vm_off
+	if bolt_mesh != null:
+		bolt_mesh.visible = not vm_off
 
 
 func _update_sway(delta: float) -> void:
@@ -419,36 +424,32 @@ uniform float aspect = 1.777;
 uniform float scope_r = 0.5;
 uniform vec2 center = vec2(0.5, 0.5);
 void fragment() {
-	vec2 p = (SCREEN_UV - center) * vec2(aspect, 1.0);
-	float d = length(p) / max(scope_r, 0.0001);
-	vec3 col;
-	float a = alpha;
-	if (d > 1.0) {
-		col = vec3(0.0);
-	} else {
-		vec2 rp = p / max(scope_r, 0.0001);
-		float vig = smoothstep(1.0, 0.55, d);
-		vec3 inner = mix(vec3(0.045, 0.055, 0.06), vec3(0.10, 0.12, 0.135), vig * 0.5);
-		float lw = 0.011;
-		float gap = 0.055;
-		float lh = step(abs(rp.y), lw) * step(gap, abs(rp.x)) * step(abs(rp.x), 0.93);
-		float lv = step(abs(rp.x), lw) * step(gap, abs(rp.y)) * step(abs(rp.y), 0.93);
-		float dots = 0.0;
-		dots = max(dots, step(length(rp - vec2(0.3, 0.0)), 0.021));
-		dots = max(dots, step(length(rp - vec2(-0.3, 0.0)), 0.021));
-		dots = max(dots, step(length(rp - vec2(0.55, 0.0)), 0.021));
-		dots = max(dots, step(length(rp - vec2(-0.55, 0.0)), 0.021));
-		dots = max(dots, step(length(rp - vec2(0.0, -0.3)), 0.021));
-		dots = max(dots, step(length(rp - vec2(0.0, -0.55)), 0.021));
-		dots = max(dots, step(length(rp - vec2(0.0, 0.3)), 0.019));
-		dots = max(dots, step(length(rp - vec2(0.0, -0.8)), 0.021));
-		float cd = step(length(rp), 0.013);
-		float ret = clamp(lh + lv + dots + cd, 0.0, 1.0);
-		inner = mix(inner, vec3(0.012), ret);
-		inner += vec3(0.04, 0.1, 0.12) * smoothstep(0.85, 0.99, d) * (1.0 - smoothstep(0.99, 1.0, d));
-		col = inner;
-	}
-	ALBEDO = col;
+	vec2 su = SCREEN_UV - center;
+	vec2 q = abs(su) * 2.0;
+	float edge = max(q.x, q.y);
+	float vig = smoothstep(0.66, 1.02, edge);
+	vec2 p = su * vec2(aspect, 1.0);
+	float lw = 0.0035;
+	float gap = 0.05;
+	float lh = step(abs(p.y), lw) * step(gap, abs(p.x)) * step(abs(p.x), 0.17);
+	float lv = step(abs(p.x), lw) * step(gap, abs(p.y)) * step(abs(p.y), 0.17);
+	float dots = 0.0;
+	dots = max(dots, step(length(p - vec2(0.085, 0.0)), 0.0038));
+	dots = max(dots, step(length(p + vec2(0.085, 0.0)), 0.0038));
+	dots = max(dots, step(length(p - vec2(0.0, 0.085)), 0.0038));
+	dots = max(dots, step(length(p + vec2(0.0, 0.085)), 0.0038));
+	dots = max(dots, step(length(p - vec2(0.14, 0.0)), 0.0032));
+	dots = max(dots, step(length(p + vec2(0.14, 0.0)), 0.0032));
+	dots = max(dots, step(length(p - vec2(0.0, 0.14)), 0.0032));
+	dots = max(dots, step(length(p + vec2(0.0, 0.14)), 0.0032));
+	float cd = step(length(p), 0.004);
+	float cross = clamp(lh + lv + dots + cd, 0.0, 1.0);
+	float glow = (1.0 - smoothstep(0.0, 0.017, length(p))) * 0.5;
+	float a_edge = vig * alpha;
+	float a_cross = cross * alpha;
+	float a_glow = glow * alpha;
+	float a = clamp(max(a_edge, max(a_cross, a_glow)), 0.0, 1.0);
+	ALBEDO = (a_glow > a_cross && a_glow > a_edge) ? vec3(1.0) : vec3(0.0);
 	ALPHA = a;
 }
 """
