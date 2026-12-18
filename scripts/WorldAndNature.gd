@@ -413,6 +413,15 @@ void fragment() {
 		tri_normal(rock_nrm, wpos, n, tri_scale * 0.8) * rock_m;
 	vec3 det = normalize(mix(n, dn, 0.65));
 
+	// лесные тропинки и мох по маске хвои/склона
+	float lit_r = tri_albedo(litter_alb, wpos, n, tri_scale * 1.6).r;
+	float path_m = smoothstep(0.60, 0.80, lit_r) * (1.0 - smoothstep(0.05, 0.15, slope)) * (1.0 - rock_m);
+	float moss_m = smoothstep(0.30, 0.46, lit_r) * smoothstep(0.10, 0.28, slope) * (1.0 - rock_m) * (1.0 - path_m);
+	vec3 path_col = vec3(0.225, 0.175, 0.125) * (0.75 + 0.5 * lit_r);
+	vec3 moss_col = vec3(0.105, 0.16, 0.07);
+	alb = mix(alb, path_col, path_m * 0.85);
+	alb = mix(alb, moss_col, moss_m * 0.7);
+
 	float wet = 1.0 - smoothstep(0.0, 1.8, h - wetline);
 	float wetm = clamp(wet, 0.0, 1.0);
 	ALBEDO = alb * mix(1.0, 0.5, wetm);
@@ -549,7 +558,8 @@ func _tree_grid_add(x: float, z: float, h: float, s: float, crown_r: float, top:
 	})
 
 
-func _make_multimesh(mesh: Mesh, transforms: Array, colors: Array, use_colors: bool) -> void:
+func _make_multimesh(mesh: Mesh, transforms: Array, colors: Array, use_colors: bool,
+		vis_range: float = 0.0) -> void:
 	if transforms.is_empty():
 		return
 	var mm := MultiMesh.new()
@@ -564,6 +574,10 @@ func _make_multimesh(mesh: Mesh, transforms: Array, colors: Array, use_colors: b
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
 	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	if vis_range > 0.0:
+		mmi.visibility_range_end = vis_range
+		mmi.visibility_range_end_margin = 10.0
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(mmi)
 
 
@@ -620,54 +634,73 @@ func _build_grass() -> ArrayMesh:
 
 
 func _collect_tree_candidates() -> Array:
+	"""1200-1500 деревьев: плотная сетка + добор, дедуп через пространственную сетку."""
 	var cand: Array = []
+	var cells: Dictionary = {}
 	var half := WORLD_SIZE * 0.5 - 14.0
 	var z := -half
 	while z <= half:
 		var x := -half
 		while x <= half:
-			var fx := x + _grass_rng.randf_range(-6.0, 6.0)
-			var fz := z + _grass_rng.randf_range(-6.0, 6.0)
+			var fx := x + _grass_rng.randf_range(-5.0, 5.0)
+			var fz := z + _grass_rng.randf_range(-5.0, 5.0)
 			var f: float = _forest.get_noise_2d(fx, fz)
 			var cl: float = _clearing.get_noise_2d(fx, fz)
-			if f > -0.14 and cl < 0.46:
+			if f > -0.16 and cl < 0.46:
 				var h := height_at(fx, fz)
 				var n := normal_at(fx, fz)
 				if h > WATER_LEVEL + 0.7 and h < 30.0 and n.y > 0.74 and sqrt(fx * fx + fz * fz) > 14.0:
-					cand.append([fx, fz, h, f])
-			x += 14.0
-		z += 14.0
-	if cand.size() < 640:
+					var key := Vector2i(int(floor(fx / 7.0)), int(floor(fz / 7.0)))
+					var dup := false
+					for cx2 in range(key.x - 1, key.x + 2):
+						for cz2 in range(key.y - 1, key.y + 2):
+							if cells.has(Vector2i(cx2, cz2)):
+								dup = true
+								break
+						if dup:
+							break
+					if not dup:
+						cand.append([fx, fz, h, f])
+						cells[key] = true
+			x += 10.0
+		z += 10.0
+	if cand.size() < 1200:
 		var z2 := -half
-		while z2 <= half and cand.size() < 840:
+		while z2 <= half and cand.size() < 1500:
 			var x2 := -half
-			while x2 <= half and cand.size() < 840:
-				var fx2 := x2 + _grass_rng.randf_range(-5.0, 5.0)
-				var fz2 := z2 + _grass_rng.randf_range(-5.0, 5.0)
+			while x2 <= half and cand.size() < 1500:
+				var fx2 := x2 + _grass_rng.randf_range(-4.0, 4.0)
+				var fz2 := z2 + _grass_rng.randf_range(-4.0, 4.0)
 				var f2: float = _forest.get_noise_2d(fx2, fz2)
 				var cl2: float = _clearing.get_noise_2d(fx2, fz2)
-				if f2 > -0.24 and cl2 < 0.52:
+				if f2 > -0.26 and cl2 < 0.52:
 					var h2 := height_at(fx2, fz2)
 					var n2 := normal_at(fx2, fz2)
 					if h2 > WATER_LEVEL + 0.7 and h2 < 30.0 and n2.y > 0.74 and sqrt(fx2 * fx2 + fz2 * fz2) > 14.0:
-						var dup := false
-						for c in cand:
-							var dx: float = c[0] - fx2
-							var dz: float = c[1] - fz2
-							if dx * dx + dz * dz < 36.0:
-								dup = true
+						var key2 := Vector2i(int(floor(fx2 / 7.0)), int(floor(fz2 / 7.0)))
+						var dup2 := false
+						for cx3 in range(key2.x - 1, key2.x + 2):
+							for cz3 in range(key2.y - 1, key2.y + 2):
+								if cells.has(Vector2i(cx3, cz3)):
+									dup2 = true
+									break
+							if dup2:
 								break
-						if not dup:
+						if not dup2:
 							cand.append([fx2, fz2, h2, f2])
-				x2 += 9.0
-			z2 += 9.0
-	while cand.size() > 880:
-		cand.remove_at(_grass_rng.randi_range(0, cand.size() - 1))
+							cells[key2] = true
+				x2 += 7.0
+			z2 += 7.0
+	while cand.size() > 1500:
+		var rm: Array = cand.pop_back()
+		cells.erase(Vector2i(int(floor(rm[0] / 7.0)), int(floor(rm[1] / 7.0))))
 	return cand
 
 
 func _collect_bush_candidates() -> Array:
+	"""1100-1300 кустов подлеска (дедуп по сетке)."""
 	var cand: Array = []
+	var cells: Dictionary = {}
 	var half := WORLD_SIZE * 0.5 - 18.0
 	var z := -half
 	while z <= half:
@@ -677,39 +710,88 @@ func _collect_bush_candidates() -> Array:
 			var bz := z + _grass_rng.randf_range(-3.0, 3.0)
 			var bf: float = _forest.get_noise_2d(bx, bz)
 			var bcl: float = _clearing.get_noise_2d(bx, bz)
-			if bf > -0.26 and bcl < 0.52:
+			if bf > -0.30 and bcl < 0.52:
 				var bh := height_at(bx, bz)
 				var bn := normal_at(bx, bz)
 				if bh > WATER_LEVEL + 0.5 and bn.y > 0.66 and sqrt(bx * bx + bz * bz) > 11.0:
-					cand.append([bx, bz, bh])
-			x += 7.0
-		z += 7.0
-	if cand.size() < 700:
+					var key := Vector2i(int(floor(bx / 5.0)), int(floor(bz / 5.0)))
+					var dup := false
+					for cx2 in range(key.x - 1, key.x + 2):
+						for cz2 in range(key.y - 1, key.y + 2):
+							if cells.has(Vector2i(cx2, cz2)):
+								dup = true
+								break
+						if dup:
+							break
+					if not dup:
+						cand.append([bx, bz, bh])
+						cells[key] = true
+			x += 6.0
+		z += 6.0
+	if cand.size() < 1100:
 		var z2 := -half
-		while z2 <= half and cand.size() < 840:
+		while z2 <= half and cand.size() < 1300:
 			var x2 := -half
-			while x2 <= half and cand.size() < 840:
+			while x2 <= half and cand.size() < 1300:
 				var bx2 := x2 + _grass_rng.randf_range(-2.5, 2.5)
 				var bz2 := z2 + _grass_rng.randf_range(-2.5, 2.5)
 				var bf2: float = _forest.get_noise_2d(bx2, bz2)
 				var bcl2: float = _clearing.get_noise_2d(bx2, bz2)
-				if bf2 > -0.36 and bcl2 < 0.58:
+				if bf2 > -0.38 and bcl2 < 0.58:
 					var bh2 := height_at(bx2, bz2)
 					var bn2 := normal_at(bx2, bz2)
 					if bh2 > WATER_LEVEL + 0.5 and bn2.y > 0.66 and sqrt(bx2 * bx2 + bz2 * bz2) > 11.0:
-						var dup := false
-						for c in cand:
-							var dx: float = c[0] - bx2
-							var dz: float = c[1] - bz2
-							if dx * dx + dz * dz < 16.0:
-								dup = true
+						var key2 := Vector2i(int(floor(bx2 / 5.0)), int(floor(bz2 / 5.0)))
+						var dup2 := false
+						for cx3 in range(key2.x - 1, key2.x + 2):
+							for cz3 in range(key2.y - 1, key2.y + 2):
+								if cells.has(Vector2i(cx3, cz3)):
+									dup2 = true
+									break
+							if dup2:
 								break
-						if not dup:
+						if not dup2:
 							cand.append([bx2, bz2, bh2])
+							cells[key2] = true
 				x2 += 5.0
 			z2 += 5.0
-	while cand.size() > 880:
-		cand.remove_at(_grass_rng.randi_range(0, cand.size() - 1))
+	while cand.size() > 1300:
+		var rm: Array = cand.pop_back()
+		cells.erase(Vector2i(int(floor(rm[0] / 5.0)), int(floor(rm[1] / 5.0))))
+	return cand
+
+
+func _collect_fern_candidates() -> Array:
+	"""800-900 папоротников: мелкий подлесок в тени леса."""
+	var cand: Array = []
+	var cells: Dictionary = {}
+	var half := WORLD_SIZE * 0.5 - 20.0
+	var z := -half
+	while z <= half and cand.size() < 900:
+		var x := -half
+		while x <= half and cand.size() < 900:
+			var fx := x + _grass_rng.randf_range(-4.0, 4.0)
+			var fz := z + _grass_rng.randf_range(-4.0, 4.0)
+			var f: float = _forest.get_noise_2d(fx, fz)
+			var cl: float = _clearing.get_noise_2d(fx, fz)
+			if f > -0.10 and cl < 0.50:
+				var h := height_at(fx, fz)
+				var n := normal_at(fx, fz)
+				if h > WATER_LEVEL + 0.5 and h < 28.0 and n.y > 0.72 and sqrt(fx * fx + fz * fz) > 12.0:
+					var key := Vector2i(int(floor(fx / 4.0)), int(floor(fz / 4.0)))
+					var dup := false
+					for cx2 in range(key.x - 1, key.x + 2):
+						for cz2 in range(key.y - 1, key.y + 2):
+							if cells.has(Vector2i(cx2, cz2)):
+								dup = true
+								break
+						if dup:
+							break
+					if not dup:
+						cand.append([fx, fz, h])
+						cells[key] = true
+			x += 9.0
+		z += 9.0
 	return cand
 
 
@@ -752,7 +834,23 @@ func _build_vegetation() -> void:
 		var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
 		bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
 		bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
-	_make_multimesh(bush_mesh, bush_tf, [], false)
+	_make_multimesh(bush_mesh, bush_tf, [], false, 70.0)
+
+	# папоротники: мелкий зелёный подлесок с тинтом через instance color
+	var fern_tf: Array = []
+	var fern_col: Array = []
+	for cand in _collect_fern_candidates():
+		var fx3: float = cand[0]
+		var fz3: float = cand[1]
+		var fh: float = cand[2]
+		var fs := _grass_rng.randf_range(0.3, 0.58)
+		var fyaw := _grass_rng.randf_range(0.0, TAU)
+		var fb := Basis(Vector3.UP, fyaw) * Basis.from_scale(
+			Vector3(fs, _grass_rng.randf_range(0.5, 0.85), fs))
+		fern_tf.append(Transform3D(fb, Vector3(fx3, fh - 0.03, fz3)))
+		fern_col.append(Color(_grass_rng.randf_range(0.45, 0.7),
+				_grass_rng.randf_range(0.75, 1.05), _grass_rng.randf_range(0.3, 0.55), 1.0))
+	_make_multimesh(bush_mesh, fern_tf, fern_col, true, 50.0)
 
 	var rock_tf: Array = []
 	var tries := 0
@@ -1034,21 +1132,31 @@ func _build_navigation() -> void:
 
 
 # ---------------------------------------------------------------- треки выслеживания
-func _blood_track_material() -> ShaderMaterial:
+func _blood_track_material(region: String = "body") -> ShaderMaterial:
+	"""Кровь по органу: лёгкие/сердце — ярко-розовая пенистая, корпус — тёмная."""
 	var m := ShaderMaterial.new()
 	var sh := Shader.new()
+	var pink := region == "heart" or region == "lungs"
+	var tint := "vec3(0.95, 0.22, 0.42)" if pink else "vec3(0.30, 0.015, 0.010)"
+	var foam := "0.9" if pink else "0.35"
 	sh.code = """
 shader_type spatial;
 render_mode unshaded, blend_mix, cull_disabled, depth_draw_never;
+uniform float sense : hint_range(0.0, 1.0) = 0.0;
 void fragment() {
 	float d = length(UV - vec2(0.5)) * 2.0;
 	float body = 1.0 - smoothstep(0.35, 1.0, d);
 	float pulse = 0.55 + 0.45 * sin(TIME * 3.2);
-	ALBEDO = vec3(0.42, 0.02, 0.015) * (0.7 + 0.6 * pulse);
-	ALBEDO += vec3(0.5, 0.05, 0.02) * pow(body, 3.0) * pulse;
+	vec3 tint = %s;
+	float grain = fract(sin(dot(floor(UV * 16.0), vec2(12.9898, 78.233))) * 43758.5453);
+	vec3 col = tint * (0.7 + 0.6 * pulse);
+	col = mix(col, tint * (1.0 + grain * %s), 0.55);
+	col += vec3(0.35, 0.06, 0.12) * pow(body, 3.0) * pulse;
+	col *= 1.0 + sense * 2.4;
+	ALBEDO = col;
 	ALPHA = body * 0.95;
 }
-"""
+""" % [tint, foam]
 	m.shader = sh
 	return m
 
@@ -1060,10 +1168,12 @@ func _hoof_track_material() -> ShaderMaterial:
 shader_type spatial;
 render_mode unshaded, blend_mix, cull_disabled, depth_draw_never;
 uniform vec4 tint : source_color = vec4(0.1, 0.08, 0.05, 0.85);
+uniform float sense : hint_range(0.0, 1.0) = 0.0;
 void fragment() {
 	float d = length((UV - vec2(0.5)) * vec2(1.4, 1.0)) * 2.0;
 	float body = 1.0 - smoothstep(0.4, 1.0, d);
-	ALBEDO = tint.rgb * (0.7 + 0.5 * (1.0 - d));
+	vec3 col = tint.rgb * (0.7 + 0.5 * (1.0 - d)) * (1.0 + sense * 2.4);
+	ALBEDO = col;
 	ALPHA = tint.a * body;
 }
 """
@@ -1071,7 +1181,22 @@ void fragment() {
 	return m
 
 
-func add_blood_track(pos: Vector3, severity: String) -> Node3D:
+var hunter_sense := false
+
+
+func set_hunter_sense(on: bool) -> void:
+	"""Q — Охотничье чутьё: подсветка следов крови и копыт."""
+	hunter_sense = on
+	var v := 1.0 if on else 0.0
+	for t in tracks:
+		if not is_instance_valid(t):
+			continue
+		var mi := t.get_child(0) as MeshInstance3D
+		if mi != null and mi.material_override is ShaderMaterial:
+			(mi.material_override as ShaderMaterial).set_shader_parameter("sense", v)
+
+
+func add_blood_track(pos: Vector3, severity: String, region: String = "body") -> Node3D:
 	var x := pos.x + rng.randf_range(-0.5, 0.5)
 	var z := pos.z + rng.randf_range(-0.5, 0.5)
 	var y := height_at(x, z)
@@ -1097,7 +1222,9 @@ func add_blood_track(pos: Vector3, severity: String) -> Node3D:
 	var mesh := st.commit()
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
-	mi.material_override = _blood_track_material()
+	var bmat := _blood_track_material(region)
+	bmat.set_shader_parameter("sense", 1.0 if hunter_sense else 0.0)
+	mi.material_override = bmat
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	node.add_child(mi)
 	var basis := Basis(n, rng.randf_range(0.0, TAU)) * Basis(Quaternion(Vector3(0, 0, 1), n))
@@ -1156,6 +1283,7 @@ func add_hoof_track(pos: Vector3, dir: Vector3, severity: String) -> Node3D:
 	var mesh := st.commit()
 	var mi := MeshInstance3D.new()
 	mi.mesh = mesh
+	mat.set_shader_parameter("sense", 1.0 if hunter_sense else 0.0)
 	mi.material_override = mat
 	mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	node.add_child(mi)
@@ -1211,9 +1339,10 @@ func _tex_grass_albedo() -> ImageTexture:
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
 		var blade := 0.5 + 0.5 * sin(float(x) * 1.9 + v * 9.0)
 		var dry := maxf(0.0, v2 - 0.66) * 1.7
-		var g := 0.24 + v * 0.2 + v2 * 0.07 + blade * 0.06 + dry * 0.1
-		var r := 0.15 + v * 0.12 + v2 * 0.05 + blade * 0.02 + dry * 0.16
-		var b := 0.055 + v * 0.055 + dry * 0.02
+		# тёмный чернозём с редкой травой и сухими проплешинами (без кислоты)
+		var g := 0.115 + v * 0.115 + v2 * 0.045 + blade * 0.045 + dry * 0.12
+		var r := 0.095 + v * 0.085 + v2 * 0.04 + blade * 0.015 + dry * 0.17
+		var b := 0.05 + v * 0.045 + dry * 0.025
 		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
@@ -1235,8 +1364,9 @@ func _tex_soil_albedo() -> ImageTexture:
 	var img := _img_from_func(256, func(x: int, y: int, s: int) -> Color:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
-		var base := 0.24 + v * 0.2 + v2 * 0.1
-		return Color(clampf(base * 1.12, 0, 1), clampf(base * 0.86, 0, 1), clampf(base * 0.58, 0, 1), 1.0)
+		# влажный тёмный чернозём
+		var base := 0.135 + v * 0.135 + v2 * 0.075
+		return Color(clampf(base * 1.04, 0, 1), clampf(base * 0.84, 0, 1), clampf(base * 0.60, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
@@ -1349,7 +1479,10 @@ func _update_wind(delta: float) -> void:
 	var drift := _detail.get_noise_2d(_wind_phase * 6.0, 313.0)
 	wind_heading += drift * delta * 0.42
 	var gust := _clearing.get_noise_2d(_wind_phase * 8.0, 77.0) * 0.5 + 0.5
-	var target_speed := 1.3 + gust * 4.6
+	# редкие штормовые порывы: база0.5-5.5 + порывы до12.0 м/с
+	var storm_raw := _forest.get_noise_2d(_wind_phase * 1.6, 55.0) * 0.5 + 0.5
+	var storm := maxf(0.0, storm_raw - 0.60) * 2.5
+	var target_speed := clampf(0.5 + gust * 5.0 + storm * 7.5, 0.5, 12.0)
 	wind_speed = lerpf(wind_speed, target_speed, 1.0 - exp(-0.7 * delta))
 	wind_dir = Vector3(cos(wind_heading), 0.0, sin(wind_heading)).normalized()
 

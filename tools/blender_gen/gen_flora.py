@@ -13,7 +13,7 @@ from mathutils import Matrix, Vector
 
 from bg_common import (MODELS_DIR, add_sphere, apply_modifiers, assign_material, bake_color,
                        clean_scene, export_glb, join_objects, new_object, proc_material,
-                       shade_smooth, smart_uv)
+                       shade_auto, shade_smooth, smart_uv)
 
 
 def _skin_graph(name: str, nodes: list, edges: list, mat, subsurf: int = 1) -> bpy.types.Object:
@@ -69,54 +69,78 @@ def _blob(name: str, center, size, yaw: float, tilt: float, mat, seed: int,
     return ob
 
 
+def _bark_displace(ob: bpy.types.Object, strength: float = 0.045) -> None:
+    """Трещиноватая кора: DISPLACE по CLOUDS-шуму."""
+    tex = bpy.data.textures.new(f"{ob.name}_bark", "CLOUDS")
+    tex.noise_scale = 0.14
+    tex.noise_depth = 3
+    mod = ob.modifiers.new("bark", "DISPLACE")
+    mod.texture = tex
+    mod.strength = strength
+    mod.texture_coords = "LOCAL"
+    apply_modifiers(ob)
+
+
 def gen_pine() -> str:
+    """Ель: рельефный ствол с корой + многоярусные поникшие хвойные лапы (skin-граф) + иголки."""
     clean_scene()
     rnd = random.Random(11)
     bark = proc_material("pine_bark", (0.30, 0.18, 0.09), (0.15, 0.09, 0.04), rough=0.9, noise_scale=8.0)
     needles = proc_material("pine_needles", (0.03, 0.075, 0.035), (0.145, 0.15, 0.055),
                             rough=0.78, noise_scale=10.0)
-    nodes: list = []
-    edges: list = []
+    # --- ствол + корни (отдельный граф → DISPLACE-кора)
+    tn: list = []
+    te: list = []
 
-    def add(co, r) -> int:
-        nodes.append((co, r))
-        return len(nodes) - 1
+    def add_t(co, r) -> int:
+        tn.append((co, r))
+        return len(tn) - 1
 
-    tr = [add((0.0, 0.0, -0.07), (0.165, 0.165)),
-          add((0.0, 0.0, 0.6), (0.14, 0.14)),
-          add((0.0, 0.0, 1.3), (0.11, 0.11)),
-          add((0.0, 0.0, 2.1), (0.08, 0.08)),
-          add((0.0, 0.0, 2.9), (0.05, 0.05)),
-          add((0.0, 0.0, 3.6), (0.02, 0.02))]
-    edges += [(tr[i], tr[i + 1]) for i in range(5)]
+    tr = [add_t((0.0, 0.0, -0.07), (0.165, 0.165)),
+          add_t((0.0, 0.0, 0.6), (0.14, 0.14)),
+          add_t((0.0, 0.0, 1.3), (0.11, 0.11)),
+          add_t((0.0, 0.0, 2.1), (0.08, 0.08)),
+          add_t((0.0, 0.0, 2.9), (0.05, 0.05)),
+          add_t((0.0, 0.0, 3.6), (0.02, 0.02))]
+    te += [(tr[i], tr[i + 1]) for i in range(5)]
     for k in range(6):
         a = k * (math.pi / 3.0) + 0.3
-        r1 = add((math.cos(a) * 0.26, math.sin(a) * 0.26, -0.11), (0.055, 0.05))
-        r2 = add((math.cos(a) * 0.5, math.sin(a) * 0.5, -0.15), (0.022, 0.02))
-        edges += [(tr[0], r1), (r1, r2)]
-    for base, tip in (
-            ((0.42, 0.18, 1.72), (0.72, 0.30, 1.98)),
-            ((-0.38, -0.20, 2.50), (-0.65, -0.34, 2.72)),
-            ((0.30, -0.32, 2.45), (0.55, -0.55, 2.62)),
-            ((-0.25, 0.20, 3.12), (-0.42, 0.34, 3.28))):
-        b = add(base, (0.032, 0.03))
-        t = add(tip, (0.013, 0.012))
-        near = tr[min(range(5), key=lambda i: abs((0.6, 1.3, 2.1, 2.9, 3.6)[i] - base[2]))]
-        edges += [(near, b), (b, t)]
-    trunk = _skin_graph("pine_trunk", nodes, edges, bark, subsurf=1)
+        r1 = add_t((math.cos(a) * 0.26, math.sin(a) * 0.26, -0.11), (0.055, 0.05))
+        r2 = add_t((math.cos(a) * 0.5, math.sin(a) * 0.5, -0.15), (0.022, 0.02))
+        te += [(tr[0], r1), (r1, r2)]
+    trunk = _skin_graph("pine_trunk", tn, te, bark, subsurf=1)
+    _bark_displace(trunk, 0.045)
     parts = [trunk]
-    tiers = [(1.1, 1.35, 6), (1.75, 1.1, 5), (2.4, 0.85, 5), (2.95, 0.55, 4)]
-    idx = 0
-    for z, reach, cnt in tiers:
+
+    # --- многоярусные поникшие лапы: единый граф лап (вниз-наружу), без бананов
+    ln: list = []
+    le: list = []
+    tier_z = (1.02, 1.52, 2.02, 2.48, 2.92, 3.28)
+    for ti, z in enumerate(tier_z):
+        reach = 1.28 * (1.0 - ti * 0.13)
+        cnt = 8 if ti < 4 else 6
         for k in range(cnt):
-            ang = 2.0 * math.pi * k / cnt + rnd.uniform(-0.25, 0.25)
-            rr = reach * 0.5 * rnd.uniform(0.8, 1.1)
-            c = (math.cos(ang) * rr, math.sin(ang) * rr, z + rnd.uniform(-0.07, 0.07))
-            length = reach * 0.62 * rnd.uniform(0.85, 1.15)
-            parts.append(_blob(f"pine_tier{idx}", c, (length, 0.19, 0.15), ang,
-                               math.radians(14.0), needles, idx))
-            idx += 1
-    parts.append(_blob("pine_tip", (0.0, 0.0, 3.5), (0.24, 0.24, 0.4), 0.0, 0.0, needles, 99))
+            ang = 2.0 * math.pi * k / cnt + ti * 0.42 + rnd.uniform(-0.16, 0.16)
+            dx, dy = math.cos(ang), math.sin(ang)
+            # узел у ствола → наружу → поник вниз (свой граф, без коллизии индексов)
+            b = len(ln)
+            ln.append(((dx * 0.08, dy * 0.08, z), (0.030, 0.028)))
+            m = len(ln)
+            ln.append(((dx * reach * 0.55, dy * reach * 0.55, z - 0.10), (0.019, 0.017)))
+            t = len(ln)
+            ln.append(((dx * reach * 1.02, dy * reach * 1.02, z - 0.34), (0.007, 0.006)))
+            le += [(b, m), (m, t)]
+            # иголки:3 вытянутых батона вдоль лапы
+            for j in range(3):
+                f = 0.35 + j * 0.3
+                c = (dx * reach * f, dy * reach * f, z - 0.05 - f * 0.22 + rnd.uniform(-0.03, 0.03))
+                parts.append(_blob(f"pine_needle{ti}_{k}_{j}", c,
+                                   (0.30 - f * 0.1, 0.075, 0.05), ang,
+                                   math.radians(12.0), needles, ti * 40 + k * 4 + j,
+                                   strength=0.10))
+    lap = _skin_graph("pine_branches", ln, le, bark, subsurf=1)
+    parts.append(lap)
+    parts.append(_blob("pine_tip", (0.0, 0.0, 3.52), (0.20, 0.20, 0.36), 0.0, 0.0, needles, 99))
     tree = join_objects(parts, "pine_tree")
     smart_uv(tree)
     bake_color(tree, MODELS_DIR, tex_size=256, prefix="pine_tree")
@@ -222,26 +246,105 @@ def gen_bush() -> str:
     return path
 
 
+def _granite_material() -> bpy.types.Material:
+    """Тёмно-серый гранит с трещинами и зелёным мхом сверху."""
+    mat = bpy.data.materials.new("rock_stone")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+    out = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value = 0.92
+    texco = nodes.new("ShaderNodeTexCoord")
+    # база: шум гранита
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = 6.0
+    noise.inputs["Detail"].default_value = 7.0
+    links.new(texco.outputs["Object"], noise.inputs["Vector"])
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.135, 0.135, 0.14, 1.0)
+    ramp.color_ramp.elements[1].color = (0.34, 0.33, 0.32, 1.0)
+    links.new(noise.outputs["Fac"], ramp.inputs["Fac"])
+    # трещины: Voronoi distance → тёмные линии
+    vor = nodes.new("ShaderNodeTexVoronoi")
+    vor.feature = "DISTANCE_TO_EDGE"
+    vor.inputs["Scale"].default_value = 5.5
+    links.new(texco.outputs["Object"], vor.inputs["Vector"])
+    crack_ramp = nodes.new("ShaderNodeValToRGB")
+    crack_ramp.color_ramp.elements[0].position = 0.0
+    crack_ramp.color_ramp.elements[0].color = (0.28, 0.27, 0.26, 1.0)
+    crack_ramp.color_ramp.elements[1].position = 0.06
+    crack_ramp.color_ramp.elements[1].color = (1.0, 1.0, 1.0, 1.0)
+    links.new(vor.outputs["Distance"], crack_ramp.inputs["Fac"])
+    mul = nodes.new("ShaderNodeMix")
+    mul.data_type = "RGBA"
+    mul.blend_type = "MULTIPLY"
+    mul.inputs["Factor"].default_value = 1.0
+    links.new(ramp.outputs["Color"], mul.inputs["A"])
+    links.new(crack_ramp.outputs["Color"], mul.inputs["B"])
+    # мох сверху: Normal.z → маска
+    geo = nodes.new("ShaderNodeNewGeometry")
+    sep = nodes.new("ShaderNodeSeparateXYZ")
+    links.new(geo.outputs["Normal"], sep.inputs["Vector"])
+    moss_noise = nodes.new("ShaderNodeTexNoise")
+    moss_noise.inputs["Scale"].default_value = 3.4
+    links.new(texco.outputs["Object"], moss_noise.inputs["Vector"])
+    mz = nodes.new("ShaderNodeMath")
+    mz.operation = "MULTIPLY"
+    links.new(sep.outputs["Z"], mz.inputs[0])
+    links.new(moss_noise.outputs["Fac"], mz.inputs[1])
+    moss_ramp = nodes.new("ShaderNodeValToRGB")
+    moss_ramp.color_ramp.elements[0].position = 0.52
+    moss_ramp.color_ramp.elements[0].color = (0.0, 0.0, 0.0, 1.0)
+    moss_ramp.color_ramp.elements[1].position = 0.80
+    moss_ramp.color_ramp.elements[1].color = (0.14, 0.24, 0.07, 1.0)
+    links.new(mz.outputs["Value"], moss_ramp.inputs["Fac"])
+    mixm = nodes.new("ShaderNodeMix")
+    mixm.data_type = "RGBA"
+    mixm.blend_type = "MIX"
+    links.new(moss_ramp.outputs["Color"], mixm.inputs["Factor"])
+    links.new(mul.outputs["Result"], mixm.inputs["A"])
+    links.new(moss_ramp.outputs["Color"], mixm.inputs["B"])
+    links.new(mixm.outputs["Result"], bsdf.inputs["Base Color"])
+    return mat
+
+
 def gen_rock() -> str:
+    """Скала: VORONOI-рельеф → DECIMATE (острые грани) → BEVEL → тёмный гранит с мхом."""
     clean_scene()
     rnd = random.Random(53)
-    stone = proc_material("rock_stone", (0.34, 0.33, 0.31), (0.5, 0.47, 0.42), rough=0.92, noise_scale=5.5)
+    stone = _granite_material()
     bm = bmesh.new()
-    add_sphere(bm, (0.0, 0.0, 0.32), (0.62, 0.55, 0.42), segments=22, rings=14)
+    add_sphere(bm, (0.0, 0.0, 0.32), (0.62, 0.55, 0.42), segments=24, rings=16)
     rock = new_object("rock", bm)
-    tex = bpy.data.textures.new("rock_clouds", "CLOUDS")
-    tex.noise_scale = 0.75
-    mod = rock.modifiers.new("displace", "DISPLACE")
+    tex = bpy.data.textures.new("rock_voronoi", "VORONOI")
+    tex.noise_scale = 0.55
+    tex.noise_intensity = 1.0
+    mod = rock.modifiers.new("voronoi", "DISPLACE")
     mod.texture = tex
-    mod.strength = 0.34
+    mod.strength = 0.42
     mod.texture_coords = "LOCAL"
+    apply_modifiers(rock)
+    # острые колотые грани
+    dec = rock.modifiers.new("decimate", "DECIMATE")
+    dec.ratio = 0.42
+    apply_modifiers(rock)
+    bev = rock.modifiers.new("bevel", "BEVEL")
+    bev.width = 0.016
+    bev.segments = 1
+    bev.limit_method = "ANGLE"
+    bev.angle_limit = math.radians(38.0)
     apply_modifiers(rock)
     min_z: float = -0.12
     for v in rock.data.vertices:
         if v.co.z < min_z:
             v.co.z = min_z
     rock.rotation_euler = (0.0, 0.0, rnd.uniform(0.0, 6.28))
-    shade_smooth(rock)
+    # плоские грани читаются лучше с shade_auto по углу
+    shade_auto(rock, angle_deg=34.0)
     assign_material(rock, stone)
     smart_uv(rock)
     bake_color(rock, MODELS_DIR, tex_size=256, prefix="rock")

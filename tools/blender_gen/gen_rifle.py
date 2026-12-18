@@ -14,17 +14,44 @@ from bg_common import (MODELS_DIR, add_box, add_cylinder, add_sphere, apply_modi
                        new_object, proc_material, shade_auto, smart_uv)
 
 
+def _walnut_material() -> bpy.types.Material:
+    """Лакированное ореховое ложе с продольным рисунком дерева."""
+    mat = bpy.data.materials.new("rifle_wood")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    nodes.clear()
+    out = nodes.new("ShaderNodeOutputMaterial")
+    bsdf = nodes.new("ShaderNodeBsdfPrincipled")
+    links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+    bsdf.inputs["Roughness"].default_value = 0.32
+    texco = nodes.new("ShaderNodeTexCoord")
+    wave = nodes.new("ShaderNodeTexWave")
+    wave.wave_type = "BANDS"
+    wave.bands_direction = "Y"
+    wave.inputs["Scale"].default_value = 18.0
+    wave.inputs["Distortion"].default_value = 6.5
+    wave.inputs["Detail"].default_value = 3.0
+    links.new(texco.outputs["Object"], wave.inputs["Vector"])
+    ramp = nodes.new("ShaderNodeValToRGB")
+    ramp.color_ramp.elements[0].color = (0.335, 0.185, 0.075, 1.0)
+    ramp.color_ramp.elements[1].color = (0.175, 0.085, 0.035, 1.0)
+    links.new(wave.outputs["Fac"], ramp.inputs["Fac"])
+    links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    return mat
+
+
 def main() -> None:
     clean_scene()
-    steel = proc_material("rifle_steel", (0.36, 0.37, 0.39), (0.27, 0.28, 0.30), rough=0.33,
-                          metal=0.9, noise_scale=13.0)
-    steel_dark = proc_material("rifle_steel_dark", (0.11, 0.11, 0.12), (0.16, 0.16, 0.17),
-                               rough=0.44, metal=0.85, noise_scale=10.0)
-    wood = proc_material("rifle_wood", (0.34, 0.19, 0.08), (0.20, 0.10, 0.04), rough=0.6,
-                         noise_scale=4.5)
+    steel = proc_material("rifle_steel", (0.36, 0.37, 0.39), (0.27, 0.28, 0.30), rough=0.25,
+                          metal=0.85, noise_scale=13.0)
+    steel_dark = proc_material("rifle_steel_dark", (0.10, 0.10, 0.11), (0.15, 0.15, 0.16),
+                               rough=0.30, metal=0.85, noise_scale=10.0)
+    wood = _walnut_material()
     rubber = proc_material("rifle_rubber", (0.045, 0.045, 0.05), None, rough=0.95)
-    lens = proc_material("rifle_lens", (0.04, 0.07, 0.11), (0.09, 0.14, 0.2), rough=0.08,
-                         metal=0.4, noise_scale=3.0)
+    lens = proc_material("rifle_lens", (0.045, 0.13, 0.15), (0.10, 0.30, 0.32), rough=0.06,
+                         metal=0.55, noise_scale=3.0)
     parts = []
 
     def box(center, size, rot=(0.0, 0.0, 0.0), mat=steel, name="part") -> None:
@@ -120,7 +147,7 @@ def main() -> None:
     assign_material(casing, brass)
     bolt.parent = rifle
     casing.parent = rifle
-    smart_uv(rifle, angle_deg=60.0, margin=0.03)
+    smart_uv(rifle, angle_deg=60.0, margin=0.08)
     bake_color(rifle, MODELS_DIR, tex_size=256, prefix="rifle")
     path = os.path.join(MODELS_DIR, "rifle.glb")
     export_glb([rifle, bolt, casing], path)

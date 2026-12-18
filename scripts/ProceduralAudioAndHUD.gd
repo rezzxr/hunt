@@ -44,6 +44,14 @@ var popup_t := 0.0
 var rangefinder := 0.0
 var track_info := ""
 var track_timer := 0.0
+var sense_on := false
+var card: Dictionary = {}
+var card_t := 0.0
+var mark_info := ""
+var pcm_roar: PackedVector2Array
+var pcm_howl: PackedVector2Array
+var pcm_call: PackedVector2Array
+var pcm_thump: PackedVector2Array
 
 
 class HuntingHUD:
@@ -66,6 +74,18 @@ class HuntingHUD:
 		var W := size.x
 		var H := size.y
 		var cx := W * 0.5
+
+		# ---------- урон: красная виньетка по краям экрана ----------
+		var dfl: float = controller.damage_flash
+		if dfl > 0.01:
+			var da := dfl * 0.55
+			var band := 46.0 + 18.0 * (1.0 - dfl)
+			draw_rect(Rect2(0.0, 0.0, W, band), Color(0.72, 0.02, 0.02, da))
+			draw_rect(Rect2(0.0, H - band, W, band), Color(0.72, 0.02, 0.02, da))
+			draw_rect(Rect2(0.0, 0.0, band, H), Color(0.72, 0.02, 0.02, da * 0.9))
+			draw_rect(Rect2(W - band, 0.0, band, H), Color(0.72, 0.02, 0.02, da * 0.9))
+			draw_rect(Rect2(band, band, W - band * 2.0, H - band * 2.0),
+				Color(0.9, 0.08, 0.06, da * 0.55), false, 3.0)
 
 		# ---------- компас ----------
 		var fwd: Vector3 = -cam.global_transform.basis.z
@@ -119,6 +139,11 @@ class HuntingHUD:
 		_draw_bar(font, Vector2(bar_x, bar_y), 170.0, "Шум", clampf(noise_v / 1.5, 0.0, 1.0), Color(0.95, 0.6, 0.25))
 		_draw_bar(font, Vector2(bar_x, bar_y + 26.0), 170.0, "Заметность", controller.visibility_level, Color(0.9, 0.3, 0.25))
 		_draw_bar(font, Vector2(bar_x, bar_y + 52.0), 170.0, "Сила", controller.stamina / 100.0, Color(0.5, 0.85, 0.4))
+		_draw_bar(font, Vector2(bar_x, bar_y + 78.0), 170.0, "Здоровье",
+			controller.health / maxf(controller.max_health, 1.0), Color(0.85, 0.28, 0.26))
+		if g.sense_on:
+			draw_string(font, Vector2(bar_x, H - 14.0), "Q — ОХОТНИЧЬЕ ЧУТЬЁ: СЛЕДЫ ПОДСВЕЧЕНЫ",
+				HORIZONTAL_ALIGNMENT_LEFT, -1.0, 13, Color(0.55, 0.95, 0.7, 0.95))
 
 		# ---------- пульс и дыхание ----------
 		var pulse: float = controller.pulse
@@ -158,6 +183,84 @@ class HuntingHUD:
 			draw_circle(cc, 2.0, Color(1, 1, 1, 0.75))
 			for d4 in [Vector2(1, 0), Vector2(-1, 0), Vector2(0, 1), Vector2(0, -1)]:
 				draw_line(cc + d4 * 7.0, cc + d4 * 14.0, Color(1, 1, 1, 0.55), 1.5)
+
+		# ---------- прицел: кратность зума и mil-деления ----------
+		if aiming:
+			draw_string(font, Vector2(cx - 50.0, 44.0), "%dx" % int(weapon.zoom_x),
+				HORIZONTAL_ALIGNMENT_CENTER, 100.0, 18, Color(1.0, 1.0, 1.0, 0.92))
+			var mil_marks := [[26.0, "1"], [52.0, "2"], [78.0, "3"], [104.0, "4"]]
+			for mm2 in mil_marks:
+				var myy: float = H * 0.5 + float(mm2[0])
+				draw_line(Vector2(cx + 6.0, myy), Vector2(cx + 16.0, myy), Color(1.0, 1.0, 1.0, 0.55), 1.0)
+				draw_line(Vector2(cx - 16.0, myy), Vector2(cx - 6.0, myy), Color(1.0, 1.0, 1.0, 0.55), 1.0)
+				draw_string(font, Vector2(cx + 19.0, myy + 4.0), str(mm2[1]),
+					HORIZONTAL_ALIGNMENT_LEFT, 24.0, 11, Color(1.0, 1.0, 1.0, 0.6))
+
+		# ---------- бинокль: пометка цели ----------
+		if g.mark_info != "":
+			var mp := Vector2(cx, H * 0.5)
+			var mcol := Color(0.6, 1.0, 0.7, 0.9)
+			for k4 in [Vector2(1.0, 1.0), Vector2(-1.0, 1.0), Vector2(1.0, -1.0), Vector2(-1.0, -1.0)]:
+				draw_line(mp + Vector2(15.0 * k4.x, 15.0 * k4.y), mp + Vector2(27.0 * k4.x, 15.0 * k4.y), mcol, 2.0)
+				draw_line(mp + Vector2(15.0 * k4.x, 15.0 * k4.y), mp + Vector2(15.0 * k4.x, 27.0 * k4.y), mcol, 2.0)
+			draw_string(font, Vector2(cx - 150.0, H * 0.5 + 48.0), g.mark_info,
+				HORIZONTAL_ALIGNMENT_CENTER, 300.0, 17, Color(0.7, 1.0, 0.75, 0.95))
+
+		# ---------- карточка трофея (осмотр E) ----------
+		if g.card_t > 0.0 and not g.card.is_empty():
+			var ca := clampf(g.card_t / 1.2, 0.0, 1.0)
+			var cw := 430.0
+			var ch := 210.0
+			var bx0 := W - cw - 30.0
+			var by0 := H * 0.5 - ch * 0.5
+			draw_rect(Rect2(bx0, by0, cw, ch), Color(0.04, 0.05, 0.04, 0.88 * ca))
+			draw_rect(Rect2(bx0, by0, cw, ch), Color(0.75, 0.62, 0.3, 0.75 * ca), false, 2.0)
+			var reg := str(g.card.get("region", "body"))
+			draw_string(font, Vector2(bx0 + 16.0, by0 + 30.0), str(g.card.get("name", "Трофей")),
+				HORIZONTAL_ALIGNMENT_LEFT, cw - 32.0, 22, Color(1.0, 0.86, 0.5, ca))
+			# схема зверя (силуэт) с точкой поражённого органа
+			var sil := Vector2(bx0 + 92.0, by0 + 122.0)
+			var sil_col := Color(0.5, 0.55, 0.46, 0.85 * ca)
+			var body_pts := PackedVector2Array()
+			for k5 in 25:
+				var aa := TAU * float(k5) / 24.0
+				body_pts.append(sil + Vector2(cos(aa) * 54.0, sin(aa) * 25.0))
+			draw_polyline(body_pts, sil_col, 3.0)
+			var head_pts := PackedVector2Array()
+			for k6 in 17:
+				var ab := TAU * float(k6) / 16.0
+				head_pts.append(sil + Vector2(72.0 + cos(ab) * 19.0, -16.0 + sin(ab) * 12.0))
+			draw_polyline(head_pts, sil_col, 3.0)
+			for lx in [-36.0, -16.0, 24.0, 44.0]:
+				draw_line(sil + Vector2(lx, 18.0), sil + Vector2(lx, 44.0), sil_col, 3.0)
+			var organ_pos := sil + Vector2(6.0, 4.0)
+			match reg:
+				"brain":
+					organ_pos = sil + Vector2(84.0, -18.0)
+				"heart":
+					organ_pos = sil + Vector2(18.0, 6.0)
+				"lungs":
+					organ_pos = sil + Vector2(30.0, -2.0)
+			draw_circle(organ_pos, 11.0, Color(1.0, 0.2, 0.2, ca * 0.35))
+			draw_circle(organ_pos, 6.0, Color(1.0, 0.25, 0.25, ca))
+			var region_ru := "корпус"
+			match reg:
+				"brain":
+					region_ru = "голова (мозг)"
+				"heart":
+					region_ru = "сердце"
+				"lungs":
+					region_ru = "лёгкие"
+			var card_lines := [
+				"Орган: %s" % region_ru,
+				"Дистанция выстрела: %d м" % int(round(float(g.card.get("dist", 0.0)))),
+				"Энергия пули: %d Дж" % int(round(float(g.card.get("energy", 0.0)))),
+				"Вес трофея: %d кг" % int(g.card.get("weight", 0)),
+			]
+			for li in card_lines.size():
+				draw_string(font, Vector2(bx0 + 186.0, by0 + 74.0 + float(li) * 32.0),
+					str(card_lines[li]), HORIZONTAL_ALIGNMENT_LEFT, cw - 202.0, 16,
+					Color(0.9, 0.92, 0.86, ca))
 
 		# ---------- хитмаркер ----------
 		if g.hitmarker_t > 0.0:
@@ -242,12 +345,17 @@ func _synth_all() -> void:
 	pcm_reload_done = _synth_click(1.25)
 	pcm_dry = _synth_click(0.55)
 	pcm_chime = _synth_chime()
+	pcm_roar = _synth_roar()
+	pcm_howl = _synth_howl()
+	pcm_call = _synth_call()
+	pcm_thump = _synth_thump()
 	for i in 5:
 		pcm_steps.append(_synth_step(i))
 
 
 func _synth_gunshot() -> PackedVector2Array:
-	var dur := 1.75
+	"""Раскатистый выстрел: удар пороха +2-секундное эхо по лесу."""
+	var dur := 2.4
 	var n := int(dur * mix_rate)
 	var base := PackedFloat32Array()
 	base.resize(n)
@@ -257,29 +365,30 @@ func _synth_gunshot() -> PackedVector2Array:
 	for i in n:
 		var t := float(i) / mix_rate
 		var w := randf_range(-1.0, 1.0)
-		var env := exp(-t / 0.032)
-		var crackv := w * env * 1.15
-		var body := sin(TAU * 68.0 * t) * exp(-t / 0.1) * 0.85
-		var sub := sin(TAU * 36.0 * t + 0.4) * exp(-t / 0.24) * 0.65
+		var env := exp(-t / 0.030)
+		var crackv := w * env * 1.2
+		var body := sin(TAU * 72.0 * t) * exp(-t / 0.11) * 0.9
+		var sub := sin(TAU * 34.0 * t + 0.4) * exp(-t / 0.3) * 0.7
 		var tail_w := randf_range(-1.0, 1.0)
 		lp += (tail_w - lp) * 0.05
-		var tail := lp * exp(-t / 0.6) * 2.2
+		var tail := lp * exp(-t / 1.1) * 2.4
 		base[i] = crackv + body + sub + tail
 		lp += (base[i] - lp) * 0.11
 		echo[i] = lp
-	var d1 := int(0.17 * mix_rate)
-	var d2 := int(0.42 * mix_rate)
-	var d3 := int(0.79 * mix_rate)
 	var mono := PackedFloat32Array()
 	mono.resize(n)
 	for i in n:
-		var v := base[i] * 0.62
-		if i >= d1:
-			v += echo[i - d1] * 0.55
-		if i >= d2:
-			v += echo[i - d2] * 0.3
-		if i >= d3:
-			v += echo[i - d3] * 0.15
+		var v := base[i] * 0.6
+		if i >= int(0.17 * mix_rate):
+			v += echo[i - int(0.17 * mix_rate)] * 0.55
+		if i >= int(0.42 * mix_rate):
+			v += echo[i - int(0.42 * mix_rate)] * 0.34
+		if i >= int(0.79 * mix_rate):
+			v += echo[i - int(0.79 * mix_rate)] * 0.22
+		if i >= int(1.25 * mix_rate):
+			v += echo[i - int(1.25 * mix_rate)] * 0.14
+		if i >= int(1.80 * mix_rate):
+			v += echo[i - int(1.80 * mix_rate)] * 0.08
 		mono[i] = v
 	return _vec_from_mono(mono, 0.95, 90)
 
@@ -393,6 +502,81 @@ func _synth_step(variant: int) -> PackedVector2Array:
 		var swish := hp * 0.5 * exp(-t / 0.09)
 		mono[i] = (thump + swish) * f_var * 0.7
 	return _vec_from_mono(mono, 0.88, 60)
+
+
+func _synth_roar() -> PackedVector2Array:
+	"""Рык медведя: низкий гул с шумом и рычанием."""
+	var dur := 1.3
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var ph := 0.0
+	var lp := 0.0
+	for i in n:
+		var t := float(i) / mix_rate
+		var f := 68.0 + 26.0 * sin(t * 9.0) - 20.0 * clampf(t / 1.1, 0.0, 1.0)
+		ph += TAU * f / mix_rate
+		var env := clampf(t / 0.05, 0.0, 1.0) * exp(-t / 0.62)
+		var w := randf_range(-1.0, 1.0)
+		lp += (w - lp) * 0.06
+		var growl := sin(ph) * 0.7 + sin(ph * 2.01) * 0.25 + lp * 0.9
+		var rasp := sin(ph * 3.7 + lp * 14.0) * 0.18 * env
+		mono[i] = (growl * env + rasp) * 0.85
+	return _vec_from_mono(mono, 1.0, 60)
+
+
+func _synth_howl() -> PackedVector2Array:
+	"""Волчий вой: тон с вибрато и подъёмом-спадом."""
+	var dur := 1.7
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var ph := 0.0
+	for i in n:
+		var t := float(i) / mix_rate
+		var shape := sin(clampf(t / 1.5, 0.0, 1.0) * PI)
+		var f := 380.0 + 240.0 * shape + 22.0 * sin(TAU * 6.5 * t)
+		ph += TAU * f / mix_rate
+		var env := clampf(t / 0.18, 0.0, 1.0) * (0.35 + 0.65 * shape)
+		var v := sin(ph) * 0.75 + sin(ph * 2.0) * 0.18 + sin(ph * 0.5) * 0.1
+		mono[i] = v * env * 0.7
+	return _vec_from_mono(mono, 0.96, 70)
+
+
+func _synth_call() -> PackedVector2Array:
+	"""Охотничий манок: зов оленя — свист с вибрато в три тяга."""
+	var dur := 1.5
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var ph := 0.0
+	for i in n:
+		var t := float(i) / mix_rate
+		var seg := fposmod(t, 0.5)
+		var burst := 1.0 if t < 1.4 else 0.0
+		var f := 2050.0 - 260.0 * (seg / 0.5) + 55.0 * sin(TAU * 11.0 * t)
+		ph += TAU * f / mix_rate
+		var env := clampf(seg / 0.03, 0.0, 1.0) * exp(-seg / 0.26) * burst
+		var v := sin(ph) * 0.72 + sin(ph * 1.5) * 0.2
+		mono[i] = v * env * 0.8
+	return _vec_from_mono(mono, 0.9, 40)
+
+
+func _synth_thump() -> PackedVector2Array:
+	"""Глухой удар когтя/лапы по корпусу."""
+	var dur := 0.5
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var lp := 0.0
+	for i in n:
+		var t := float(i) / mix_rate
+		var w := randf_range(-1.0, 1.0)
+		lp += (w - lp) * 0.09
+		var env := clampf(t / 0.006, 0.0, 1.0) * exp(-t / 0.12)
+		var thud := sin(TAU * 95.0 * t) * exp(-t / 0.09) * 0.9
+		mono[i] = (thud + lp * 1.4 * exp(-t / 0.05)) * env
+	return _vec_from_mono(mono, 1.0, 30)
 
 
 # ================================================================= воспроизведение
@@ -509,6 +693,34 @@ func on_weapon_sfx(kind: String) -> void:
 			_play_pcm(pcm_dry, -16.0)
 		"shot_mech":
 			_play_pcm(pcm_bolt, -22.0)
+		"zoom":
+			_play_pcm(pcm_dry, -26.0)
+
+
+func on_call_used() -> void:
+	_play_pcm(pcm_call, -6.0)
+
+
+func on_animal_sound(kind: String) -> void:
+	match kind:
+		"bear_roar":
+			_play_pcm(pcm_roar, -4.0)
+		"wolf_howl":
+			_play_pcm(pcm_howl, -9.0)
+		"player_hit":
+			_play_pcm(pcm_thump, -3.0)
+
+
+func on_binocular_toggled() -> void:
+	mark_info = ""
+
+
+func show_trophy_card(trophy: Dictionary) -> void:
+	if trophy.is_empty():
+		return
+	card = trophy
+	card_t = 9.0
+	_play_pcm(pcm_chime, -10.0)
 
 
 func show_trophy(trophy: Dictionary, count: int) -> void:
@@ -560,6 +772,8 @@ func _process(delta: float) -> void:
 		hitmarker_t -= delta
 	if popup_t > 0.0:
 		popup_t -= delta
+	if card_t > 0.0:
+		card_t -= delta
 	_push_wind()
 	_pump_one_shots()
 	_update_heartbeat(delta)
@@ -600,6 +814,38 @@ func _update_sensors(delta: float) -> void:
 			var r := get_world_3d().direct_space_state.intersect_ray(q)
 			if not r.is_empty():
 				rangefinder = from.distance_to(r.position)
+	# пометка цели в бинокле (10x)
+	if controller.binocular and not weapon.aiming:
+		var cam3 = controller.camera
+		if cam3 != null:
+			var f3: Vector3 = cam3.global_position
+			var d3: Vector3 = -cam3.global_transform.basis.z
+			var q3 := PhysicsRayQueryParameters3D.create(f3, f3 + d3 * 600.0, 1 | 4 | 8)
+			q3.collide_with_areas = true
+			var r3 := get_world_3d().direct_space_state.intersect_ray(q3)
+			mark_info = ""
+			if not r3.is_empty() and r3.collider is Area3D:
+				var an: Node = r3.collider
+				while an != null and not an.has_method("apply_hit"):
+					an = an.get_parent()
+				if an != null and an.has_method("is_dead"):
+					var type_name := "Зверь"
+					var type_v: Variant = an.get("animal_type")
+					if type_v != null:
+						match str(type_v):
+							"deer":
+								type_name = "Олень"
+							"boar":
+								type_name = "Кабан"
+							"wolf":
+								type_name = "Волк"
+							"bear":
+								type_name = "Медведь"
+					if an.is_dead():
+						type_name += " (добыча)"
+					mark_info = "%s · %d м" % [type_name, int(round(f3.distance_to(r3.position)))]
+	else:
+		mark_info = ""
 	# наведение на след
 	track_timer -= delta
 	if track_timer <= 0.0:

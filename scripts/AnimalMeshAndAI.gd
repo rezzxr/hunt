@@ -8,7 +8,7 @@ extends CharacterBody3D
 signal died(animal: Node3D, trophy: Dictionary)
 signal wounded(animal: Node3D, severity: String)
 
-enum State { FEED, WALK, ALERT, PANIC, WOUNDED, EXHAUST, DEAD }
+enum State { FEED, WALK, ALERT, PANIC, WOUNDED, EXHAUST, HUNT, ATTACK, DEAD }
 
 const L_WORLD := 1
 const L_HITBOX := 4
@@ -20,11 +20,20 @@ const DEER_SPEED_PANIC := 8.7
 const BOAR_SPEED_WALK := 1.4
 const BOAR_SPEED_TROT := 3.6
 const BOAR_SPEED_PANIC := 6.9
+const WOLF_SPEED_WALK := 2.0
+const WOLF_SPEED_TROT := 6.5
+const WOLF_SPEED_PANIC := 10.5
+const BEAR_SPEED_WALK := 1.6
+const BEAR_SPEED_TROT := 4.6
+const BEAR_SPEED_PANIC := 8.2
 
 const SMELL_RANGE := 150.0
+const BEAR_ROAR_RANGE := 30.0
 
 const DeerScene := preload("res://assets/models/deer.glb")
 const BoarScene := preload("res://assets/models/boar.glb")
+const WolfScene := preload("res://assets/models/wolf.glb")
+const BearScene := preload("res://assets/models/bear.glb")
 
 var animal_type := "deer"
 var world: Node = null
@@ -55,6 +64,17 @@ var flee_timer := 0.0
 var corpse_timer := 0.0
 var size_k := 1.0
 var antler_tines := 0
+var is_boss := false
+var main_ref: Node = null
+var trophy_data: Dictionary = {}
+var last_shot_dist := 0.0
+var last_shot_energy := 0.0
+var attack_cooldown := 0.0
+var roar_cooldown := 0.0
+var pack_target := Vector3.ZERO
+var has_pack_target := false
+var _hunt_retarget := 0.0
+var attack_landed := false
 var rng := RandomNumberGenerator.new()
 
 var model_root: Node3D
@@ -67,9 +87,10 @@ var hitbox_specs: Array = []
 var main_shape: CollisionShape3D
 
 
-func setup(w: Node, p: Node) -> void:
+func setup(w: Node, p: Node, m: Node = null) -> void:
 	world = w
 	player = p
+	main_ref = m
 
 
 func is_dead() -> bool:
@@ -80,19 +101,88 @@ func _ready() -> void:
 	rng.seed = randi()
 	sense_offset = rng.randf_range(0.0, 0.3)
 	size_k = rng.randf_range(0.86, 1.22)
-	max_health = 100.0 if animal_type == "deer" else 135.0
+	if is_boss and animal_type == "deer":
+		size_k = 1.28
+		antler_tines = 10
+	max_health = _max_health_for()
 	health = max_health
 
 	_build_body()
 	_build_collision_and_hitboxes()
 	_build_navigation()
+	_snap_to_ground()
 	_enter(State.FEED)
+	if not is_herbivore():
+		_enter(State.WALK)
 	_pick_wander_target()
 
 
+func is_herbivore() -> bool:
+	return animal_type == "deer" or animal_type == "boar"
+
+
+func is_predator() -> bool:
+	return animal_type == "wolf" or animal_type == "bear"
+
+
+func is_wounded() -> bool:
+	return state == State.WOUNDED
+
+
+func _max_health_for() -> float:
+	match animal_type:
+		"boar":
+			return 135.0
+		"wolf":
+			return 110.0
+		"bear":
+			return 280.0
+	return 100.0
+
+
+func _snap_to_ground() -> void:
+	"""Железная посадка: физический луч сверху вниз — копыта строго на земле."""
+	var x := global_position.x
+	var z := global_position.z
+	var q := PhysicsRayQueryParameters3D.create(
+		Vector3(x, 500.0, z), Vector3(x, -500.0, z), L_WORLD)
+	var hit: Dictionary = get_world_3d().direct_space_state.intersect_ray(q)
+	var y: float
+	if not hit.is_empty():
+		y = float(hit.position.y) + 0.05
+	else:
+		y = WorldScriptRef.height_at(x, z) + 0.05
+	if y < WorldScriptRef.WATER_LEVEL + 0.3:
+		y = WorldScriptRef.height_at(x, z) + 0.05
+	global_position = Vector3(x, y, z)
+	velocity = Vector3.ZERO
+
+
 # ================================================================= модель
+var clip_walk := "Walk"
+var clip_run := "Run"
+var clip_graze := ""
+var clip_attack := ""
+
+
+func _first_clip(candidates: Array) -> String:
+	for cname in candidates:
+		if anim != null and anim.has_animation(str(cname)):
+			return str(cname)
+	return ""
+
+
 func _build_body() -> void:
-	var scene: PackedScene = DeerScene if animal_type == "deer" else BoarScene
+	var scene: PackedScene
+	match animal_type:
+		"boar":
+			scene = BoarScene
+		"wolf":
+			scene = WolfScene
+		"bear":
+			scene = BearScene
+		_:
+			scene = DeerScene
 	var inst: Node = scene.instantiate()
 	model_root = Node3D.new()
 	model_root.name = "Model"
@@ -107,11 +197,18 @@ func _build_body() -> void:
 	if anim == null:
 		push_error("%s.glb: AnimationPlayer не найден" % animal_type)
 	else:
-		for cname in ["Idle", "Walk", "Run", "Graze"]:
-			if anim.has_animation(cname):
+		clip_walk = _first_clip(["Walk", "Trot"])
+		clip_run = _first_clip(["Run", "Gallop", "Sprint", "Charge"])
+		clip_graze = _first_clip(["Graze"])
+		clip_attack = _first_clip(["Bite", "Swipe"])
+		for cname in ["Idle", clip_walk, clip_run, clip_graze, clip_attack, "Trot", "Sprint",
+				"Charge", "Gallop"]:
+			if cname != "" and anim.has_animation(cname):
 				anim.get_animation(cname).loop_mode = Animation.LOOP_LINEAR
 		if anim.has_animation("Death"):
 			anim.get_animation("Death").loop_mode = Animation.LOOP_NONE
+		if clip_attack != "" and anim.has_animation(clip_attack):
+			anim.get_animation(clip_attack).loop_mode = Animation.LOOP_NONE
 		anim.play("Idle")
 		anim_clip = "Idle"
 
@@ -142,12 +239,19 @@ func _build_collision_and_hitboxes() -> void:
 	var box := BoxShape3D.new()
 	var sh_pos: Vector3
 	var sh_size: Vector3
-	if animal_type == "deer":
-		sh_pos = Vector3(0.0, 0.72, -0.35)
-		sh_size = Vector3(0.5, 1.15, 1.55)
-	else:
-		sh_pos = Vector3(0.0, 0.45, -0.4)
-		sh_size = Vector3(0.56, 0.78, 1.4)
+	match animal_type:
+		"deer":
+			sh_pos = Vector3(0.0, 0.72, -0.35)
+			sh_size = Vector3(0.5, 1.15, 1.55)
+		"wolf":
+			sh_pos = Vector3(0.0, 0.5, -0.42)
+			sh_size = Vector3(0.36, 0.85, 1.4)
+		"bear":
+			sh_pos = Vector3(0.0, 0.78, -0.4)
+			sh_size = Vector3(0.72, 1.35, 1.8)
+		_:
+			sh_pos = Vector3(0.0, 0.45, -0.4)
+			sh_size = Vector3(0.56, 0.78, 1.4)
 	box.size = sh_size
 	main_shape.shape = box
 	main_shape.position = sh_pos
@@ -162,6 +266,22 @@ func _build_collision_and_hitboxes() -> void:
 			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, -0.17), "r": 0.19},
 			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, 0.01), "r": 0.19},
 			{"region": "body", "bone": "spine1", "off": Vector3(0.0, 0.06, 0.15), "box": Vector3(0.55, 0.7, 0.95)},
+		]
+	elif animal_type == "wolf":
+		regions = [
+			{"region": "brain", "bone": "head", "off": Vector3(0.0, 0.04, -0.14), "r": 0.10},
+			{"region": "heart", "bone": "spine2", "off": Vector3(0.02, -0.04, -0.10), "r": 0.11},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.02, -0.13), "r": 0.14},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.02, 0.02), "r": 0.14},
+			{"region": "body", "bone": "spine1", "off": Vector3(0.0, 0.04, 0.1), "box": Vector3(0.4, 0.5, 0.9)},
+		]
+	elif animal_type == "bear":
+		regions = [
+			{"region": "brain", "bone": "head", "off": Vector3(0.0, 0.06, -0.18), "r": 0.15},
+			{"region": "heart", "bone": "spine2", "off": Vector3(0.03, -0.05, -0.15), "r": 0.19},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.04, -0.20), "r": 0.24},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.04, 0.02), "r": 0.24},
+			{"region": "body", "bone": "spine1", "off": Vector3(0.0, 0.07, 0.16), "box": Vector3(0.8, 0.85, 1.2)},
 		]
 	else:
 		regions = [
@@ -217,7 +337,14 @@ func _eye_position() -> Vector3:
 	if idx < 0:
 		return global_position + Vector3(0.0, 1.2, 0.0)
 	var pose: Transform3D = skeleton.get_bone_global_pose(idx)
-	var off := Vector3(0.0, 0.1, -0.14) if animal_type == "deer" else Vector3(0.0, 0.04, -0.11)
+	var off := Vector3(0.0, 0.1, -0.14)
+	match animal_type:
+		"wolf":
+			off = Vector3(0.0, 0.07, -0.13)
+		"bear":
+			off = Vector3(0.0, 0.1, -0.17)
+		"boar":
+			off = Vector3(0.0, 0.04, -0.11)
 	return skeleton.global_transform * (pose.origin + off)
 
 
@@ -251,7 +378,12 @@ func hear_gunshot(pos: Vector3, loudness: float) -> void:
 	detect_level = minf(3.0, detect_level + add * 0.8)
 	last_stimulus = pos
 	has_stimulus = true
-	if add > 1.1 and state != State.PANIC and stamina > 14.0:
+	if is_predator():
+		if add > 0.6 and state != State.HUNT and state != State.ATTACK:
+			pack_target = pos
+			has_pack_target = true
+			_enter(State.HUNT)
+	elif add > 1.1 and state != State.PANIC and stamina > 14.0:
 		_start_panic()
 	elif state in [State.FEED, State.WALK]:
 		_enter(State.ALERT)
@@ -318,21 +450,119 @@ func _steer(target: Vector3) -> Vector3:
 
 
 func _max_speed() -> float:
-	if animal_type == "deer":
-		return DEER_SPEED_PANIC
-	return BOAR_SPEED_PANIC
+	match animal_type:
+		"wolf":
+			return WOLF_SPEED_PANIC
+		"bear":
+			return BEAR_SPEED_PANIC
+		"boar":
+			return BOAR_SPEED_PANIC
+	return DEER_SPEED_PANIC
 
 
 func _walk_speed() -> float:
-	if animal_type == "deer":
-		return DEER_SPEED_WALK
-	return BOAR_SPEED_WALK
+	match animal_type:
+		"wolf":
+			return WOLF_SPEED_WALK
+		"bear":
+			return BEAR_SPEED_WALK
+		"boar":
+			return BOAR_SPEED_WALK
+	return DEER_SPEED_WALK
 
 
 func _trot_speed() -> float:
-	if animal_type == "deer":
-		return DEER_SPEED_TROT
-	return BOAR_SPEED_TROT
+	match animal_type:
+		"wolf":
+			return WOLF_SPEED_TROT
+		"bear":
+			return BEAR_SPEED_TROT
+		"boar":
+			return BOAR_SPEED_TROT
+	return DEER_SPEED_TROT
+
+
+func _attack_range() -> float:
+	return 2.1 if animal_type == "wolf" else 2.8
+
+
+# ================================================================= хищники
+func _play_roar() -> void:
+	if main_ref != null and main_ref.has_method("play_animal_sound"):
+		var kind := "bear_roar" if animal_type == "bear" else "wolf_howl"
+		main_ref.play_animal_sound(kind)
+
+
+func _hunt_target() -> Vector3:
+	"""Цель охоты: общая точка стаи → раненый зверь → игрок."""
+	if has_pack_target:
+		return pack_target
+	if main_ref != null and main_ref.get("animals") != null:
+		var best_d := 60.0
+		var best_pos := Vector3.INF
+		for a in main_ref.animals:
+			if a == self or not is_instance_valid(a):
+				continue
+			if a.has_method("is_wounded") and a.is_wounded() and not a.is_dead():
+				var dd: float = global_position.distance_to(a.global_position)
+				if dd < best_d:
+					best_d = dd
+					best_pos = a.global_position
+		if best_pos != Vector3.INF:
+			return best_pos
+	if player != null:
+		return player.global_position
+	return global_position
+
+
+func pack_join(target_pos: Vector3) -> void:
+	if not is_predator() or state == State.DEAD:
+		return
+	pack_target = target_pos
+	has_pack_target = true
+	_hunt_retarget = 0.0
+	_enter(State.HUNT)
+
+
+func attracted_by(pos: Vector3) -> void:
+	"""Манок: ближайшие олени настораживаются и идут в сторону звука."""
+	if state == State.DEAD or not is_herbivore():
+		return
+	last_stimulus = pos
+	has_stimulus = true
+	alertness = minf(3.0, alertness + 1.4)
+	detect_level = minf(3.0, detect_level + 0.6)
+	wander_target = pos
+	nav_dirty = true
+	if state in [State.FEED, State.WALK, State.ALERT]:
+		_enter(State.WALK)
+
+
+func _land_attack() -> void:
+	var dmg := 18.0
+	if animal_type == "bear":
+		dmg = 38.0
+	if player != null and global_position.distance_to(player.global_position) < _attack_range() + 1.7:
+		if player.has_method("can_take_hit") and player.can_take_hit():
+			player.take_damage(dmg)
+			if player.has_method("notify_hit_landed"):
+				player.notify_hit_landed()
+			if main_ref != null and main_ref.has_method("play_animal_sound"):
+				main_ref.play_animal_sound("player_hit")
+			return
+	if main_ref != null and main_ref.get("animals") != null:
+		var prey: Node = null
+		var best_d := _attack_range() + 1.7
+		for a in main_ref.animals:
+			if a == self or not is_instance_valid(a) or a.is_dead():
+				continue
+			if a.has_method("is_wounded") and a.is_wounded():
+				var dd: float = global_position.distance_to(a.global_position)
+				if dd < best_d:
+					best_d = dd
+					prey = a
+		if prey != null:
+			prey.apply_hit("body", dmg * 1.6, -global_transform.basis.z, prey.global_position)
 
 
 func _physics_process(delta: float) -> void:
@@ -342,7 +572,7 @@ func _physics_process(delta: float) -> void:
 
 	match state:
 		State.FEED:
-			if grazing:
+			if grazing and is_herbivore():
 				speed = 0.0
 				graze_timer -= delta
 				if graze_timer <= 0.0:
@@ -352,8 +582,9 @@ func _physics_process(delta: float) -> void:
 				speed = _walk_speed() * 0.75
 				desired = _steer(wander_target)
 				if desired == Vector3.ZERO or global_position.distance_to(wander_target) < 3.0:
-					grazing = true
-					graze_timer = rng.randf_range(4.0, 9.0)
+					if is_herbivore():
+						grazing = true
+						graze_timer = rng.randf_range(4.0, 9.0)
 					wander_target = global_position
 			if state_timer > 30.0:
 				_pick_wander_target()
@@ -430,6 +661,33 @@ func _physics_process(delta: float) -> void:
 				else:
 					_enter(State.WALK)
 					_pick_wander_target()
+		State.HUNT:
+			attack_cooldown = maxf(0.0, attack_cooldown - delta)
+			roar_cooldown = maxf(0.0, roar_cooldown - delta)
+			_hunt_retarget -= delta
+			var ht := _hunt_target()
+			var hd := global_position.distance_to(ht)
+			if animal_type == "bear" and hd < BEAR_ROAR_RANGE and roar_cooldown <= 0.0:
+				roar_cooldown = 5.0
+				_play_roar()
+			if hd <= _attack_range():
+				attack_landed = false
+				_enter(State.ATTACK)
+			else:
+				speed = _max_speed() * 0.86
+				desired = _steer(ht)
+				stamina = minf(100.0, stamina + 5.0 * delta)
+				if state_timer > 26.0:
+					has_pack_target = false
+					enter_calm()
+		State.ATTACK:
+			speed = 0.0
+			desired = Vector3.ZERO
+			if not attack_landed and state_timer > 0.35:
+				attack_landed = true
+				_land_attack()
+			if state_timer > 0.95:
+				_enter(State.HUNT)
 		State.DEAD:
 			speed = 0.0
 			desired = Vector3.ZERO
@@ -447,6 +705,10 @@ func _physics_process(delta: float) -> void:
 		move_and_slide()
 		_face_movement(delta)
 		_update_bleeding_tracks(delta)
+		# страховка: никогда не проваливаться под карту
+		var gh := WorldScriptRef.height_at(global_position.x, global_position.z)
+		if global_position.y < gh - 3.0:
+			_snap_to_ground()
 	else:
 		velocity = Vector3.ZERO
 
@@ -512,19 +774,23 @@ func _update_animation(delta: float) -> void:
 	var hspeed := Vector2(velocity.x, velocity.z).length()
 	if state == State.DEAD:
 		clip = "Death"
-	elif grazing and (state == State.FEED or state == State.WOUNDED):
-		clip = "Graze"
-	elif hspeed > 5.0 or (state == State.PANIC and hspeed > 3.0):
-		clip = "Run"
+	elif state == State.ATTACK and clip_attack != "":
+		clip = clip_attack
+	elif grazing and (state == State.FEED or state == State.WOUNDED) and clip_graze != "":
+		clip = clip_graze
+	elif hspeed > 5.0 or (state in [State.PANIC, State.HUNT] and hspeed > 3.0):
+		clip = clip_run
 	elif hspeed > 0.4:
-		clip = "Walk"
+		clip = clip_walk
 	if clip != anim_clip:
 		anim_clip = clip
 		anim.play(clip, 0.18 if clip != "Death" else 0.08)
-	if clip == "Walk":
+	if clip == clip_walk and clip_walk != "":
 		anim.speed_scale = clampf(hspeed / 1.6, 0.55, 1.7)
-	elif clip == "Run":
+	elif clip == clip_run and clip_run != "":
 		anim.speed_scale = clampf(hspeed / 6.5, 0.6, 1.5)
+	elif state == State.ATTACK:
+		anim.speed_scale = 1.0
 	else:
 		anim.speed_scale = 1.0
 
@@ -540,7 +806,7 @@ func _update_bleeding_tracks(delta: float) -> void:
 		if track_acc > 1.1:
 			track_acc = 0.0
 			if world != null and world.has_method("add_blood_track"):
-				world.add_blood_track(global_position, sev)
+				world.add_blood_track(global_position, sev, last_hit_region)
 		if hoof_acc > 1.6:
 			hoof_acc = 0.0
 			hoof_side = -hoof_side
@@ -627,7 +893,11 @@ func _sense(dt: float) -> void:
 	alertness = clampf(alertness - dt * 0.12, 0.0, 3.0)
 
 	# --- переходы ---
-	if state in [State.FEED, State.WALK, State.ALERT]:
+	if is_predator() and state in [State.FEED, State.WALK, State.ALERT]:
+		if detect_level > 0.9 or alertness > 1.3:
+			_hunt_retarget = 0.0
+			_enter(State.HUNT)
+	elif state in [State.FEED, State.WALK, State.ALERT]:
 		if (detect_level > 1.4 or alertness > 1.9) and stamina > 14.0:
 			_start_panic()
 		elif (detect_level > 0.5 or alertness > 0.7) and state in [State.FEED, State.WALK]:
@@ -638,10 +908,13 @@ func _sense(dt: float) -> void:
 
 
 # ================================================================= урон и смерть
-func apply_hit(region: String, dmg: float, _dir: Vector3, _pos: Vector3) -> void:
+func apply_hit(region: String, dmg: float, _dir: Vector3, _pos: Vector3,
+		shot_dist: float = 0.0, shot_energy: float = 0.0) -> void:
 	if state == State.DEAD:
 		return
 	last_hit_region = region
+	last_shot_dist = shot_dist
+	last_shot_energy = shot_energy
 	match region:
 		"brain":
 			health = 0.0
@@ -663,8 +936,14 @@ func apply_hit(region: String, dmg: float, _dir: Vector3, _pos: Vector3) -> void
 	if player != null:
 		last_stimulus = player.global_position
 		has_stimulus = true
-	if state != State.PANIC:
-		if health < max_health * 0.55 or bleeding > 0.5:
+	if state != State.PANIC and state != State.HUNT and state != State.ATTACK:
+		if is_predator():
+			if player != null:
+				last_stimulus = player.global_position
+				has_stimulus = true
+			_hunt_retarget = 0.0
+			_enter(State.HUNT)
+		elif health < max_health * 0.55 or bleeding > 0.5:
 			_enter(State.WOUNDED)
 			_recompute_flee()
 		else:
@@ -693,19 +972,49 @@ func _die() -> void:
 		var tines := antler_tines + rng.randi_range(0, 2)
 		var base := 58 + tines * 11 + rng.randi_range(0, 16)
 		trophy = {
-			"name": "Благородный олень",
+			"name": "Благородный олень" + (" (вожак)" if is_boss else ""),
 			"score": int(base * mult),
 			"region": last_hit_region,
 			"tines": tines,
+			"weight": int(180.0 * size_k + rng.randf_range(0.0, 70.0)),
+			"dist": last_shot_dist,
+			"energy": last_shot_energy,
+			"species": "deer",
 		}
-	else:
+	elif animal_type == "boar":
 		var base2 := int(46.0 * size_k + rng.randi_range(0, 26))
 		trophy = {
 			"name": "Кабан",
 			"score": int(base2 * mult),
 			"region": last_hit_region,
 			"weight": int(60.0 * size_k + rng.randf_range(0.0, 30.0)),
+			"dist": last_shot_dist,
+			"energy": last_shot_energy,
+			"species": "boar",
 		}
+	elif animal_type == "wolf":
+		var base3 := int(74.0 * size_k + rng.randi_range(0, 24))
+		trophy = {
+			"name": "Серый волк",
+			"score": int(base3 * mult),
+			"region": last_hit_region,
+			"weight": int(34.0 * size_k + rng.randf_range(0.0, 14.0)),
+			"dist": last_shot_dist,
+			"energy": last_shot_energy,
+			"species": "wolf",
+		}
+	else:
+		var base4 := int(170.0 * size_k + rng.randi_range(0, 60))
+		trophy = {
+			"name": "Бурый медведь",
+			"score": int(base4 * mult),
+			"region": last_hit_region,
+			"weight": int(190.0 * size_k + rng.randf_range(0.0, 160.0)),
+			"dist": last_shot_dist,
+			"energy": last_shot_energy,
+			"species": "bear",
+		}
+	trophy_data = trophy
 	died.emit(self, trophy)
 
 
