@@ -572,7 +572,7 @@ func _build_grass() -> ArrayMesh:
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var r := RandomNumberGenerator.new()
 	r.seed = 31337
-	for b in 40:
+	for bi in 40:
 		var cx := r.randf_range(-0.22, 0.22)
 		var cz := r.randf_range(-0.22, 0.22)
 		var h := r.randf_range(0.34, 0.72)
@@ -1137,7 +1137,7 @@ func add_hoof_track(pos: Vector3, dir: Vector3, severity: String) -> Node3D:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	for side in [-1.0, 1.0]:
-		var c := Vector3(right.x, 0, right.z) * 0.11 * side
+		var c: Vector3 = Vector3(right.x, 0, right.z) * 0.11 * side
 		var w := 0.075
 		var h := 0.13
 		var pts := [

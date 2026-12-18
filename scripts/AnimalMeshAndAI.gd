@@ -591,8 +591,9 @@ func _sense(dt: float) -> void:
 		var cosang := fwd.dot(dir_n)
 		if cosang > cos(deg_to_rad(58.0)) or d < 10.0:
 			var q := PhysicsRayQueryParameters3D.create(eye, pp, L_WORLD | 2, [get_rid()])
-			var r := get_world_3d().direct_space_state.intersect_ray(q)
-			var clear := r.is_empty() or r.collider == player
+			var r: Variant = get_world_3d().direct_space_state.intersect_ray(q)
+			var rd: Dictionary = r if r is Dictionary else {}
+			var clear: bool = rd.is_empty() or rd.collider == player
 			if clear:
 				var vis: float = 0.8
 				if player.has_method("get"):
