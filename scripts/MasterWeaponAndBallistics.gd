@@ -33,6 +33,8 @@ var flash_particles: GPUParticles3D
 var scope_overlay: MeshInstance3D
 var overlay_mat: ShaderMaterial
 var casing_mesh: Mesh
+var laser_beam: MeshInstance3D = null
+var laser_dot: MeshInstance3D = null
 
 var fire_held := false
 var aim_held := false
@@ -76,6 +78,7 @@ func _ready() -> void:
 	_build_viewmodel()
 	_build_muzzle_fx()
 	_build_scope_overlay()
+	_build_laser()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -144,6 +147,7 @@ func _update_aim(delta: float) -> void:
 		camera.fov = lerpf(camera.fov, target_fov, 1.0 - exp(-10.0 * delta))
 	if scope_overlay != null:
 		scope_overlay.visible = aim_blend > 0.02
+	_update_laser()
 	var vm_off := aim_blend > 0.5
 	if body_mesh != null:
 		body_mesh.visible = not vm_off
@@ -423,6 +427,110 @@ void fragment() {
 	flash_particles.draw_pass_1 = star
 	flash_particles.emitting = false
 	muzzle.add_child(flash_particles)
+
+
+func _build_laser() -> void:
+	"""Лазерный целеуказатель: аддитивный луч от ствола + пятно попадания."""
+	var beam_mat := ShaderMaterial.new()
+	var beam_sh := Shader.new()
+	beam_sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, blend_add;
+uniform vec3 beam_color = vec3(1.0, 0.07, 0.05);
+void fragment() {
+	float edge = 1.0 - abs(UV.x - 0.5) * 2.0;
+	float fade = pow(max(edge, 0.0), 1.7) * (1.0 - UV.y * 0.45);
+	ALBEDO = beam_color * fade * 1.5;
+	ALPHA = fade;
+}
+"""
+	beam_mat.shader = beam_sh
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st.set_uv(Vector2(0.0, 0.0))
+	st.add_vertex(Vector3(-0.012, 0.0, 0.0))
+	st.set_uv(Vector2(1.0, 0.0))
+	st.add_vertex(Vector3(0.012, 0.0, 0.0))
+	st.set_uv(Vector2(1.0, 1.0))
+	st.add_vertex(Vector3(0.012, 0.0, 1.0))
+	st.set_uv(Vector2(0.0, 1.0))
+	st.add_vertex(Vector3(-0.012, 0.0, 1.0))
+	st.index()
+	laser_beam = MeshInstance3D.new()
+	laser_beam.mesh = st.commit()
+	laser_beam.material_override = beam_mat
+	laser_beam.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	laser_beam.visible = false
+	add_child(laser_beam)
+	var dot_mat := ShaderMaterial.new()
+	var dot_sh := Shader.new()
+	dot_sh.code = """
+shader_type spatial;
+render_mode unshaded, cull_disabled, blend_add;
+uniform vec3 dot_color = vec3(1.0, 0.09, 0.06);
+void fragment() {
+	float d = distance(UV, vec2(0.5));
+	float glow = smoothstep(0.5, 0.0, d);
+	float core = smoothstep(0.13, 0.0, d);
+	ALBEDO = dot_color * (glow * 0.5 + core * 2.4);
+	ALPHA = glow;
+}
+"""
+	dot_mat.shader = dot_sh
+	var st2 := SurfaceTool.new()
+	st2.begin(Mesh.PRIMITIVE_TRIANGLES)
+	st2.set_uv(Vector2(0.0, 0.0))
+	st2.add_vertex(Vector3(-0.5, -0.5, 0.0))
+	st2.set_uv(Vector2(1.0, 0.0))
+	st2.add_vertex(Vector3(0.5, -0.5, 0.0))
+	st2.set_uv(Vector2(1.0, 1.0))
+	st2.add_vertex(Vector3(0.5, 0.5, 0.0))
+	st2.set_uv(Vector2(0.0, 1.0))
+	st2.add_vertex(Vector3(-0.5, 0.5, 0.0))
+	st2.index()
+	laser_dot = MeshInstance3D.new()
+	laser_dot.mesh = st2.commit()
+	laser_dot.material_override = dot_mat
+	laser_dot.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	laser_dot.visible = false
+	add_child(laser_dot)
+
+
+func _update_laser() -> void:
+	if laser_beam == null or laser_dot == null or camera == null:
+		return
+	var want := aiming and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	laser_beam.visible = want
+	laser_dot.visible = want
+	if not want:
+		return
+	var fwd := -camera.global_transform.basis.z
+	var up := camera.global_transform.basis.y
+	var origin := camera.global_position + fwd * 0.45 - up * 0.11
+	var q := PhysicsRayQueryParameters3D.create(origin, origin + fwd * 90.0, 1 | 4 | 8)
+	var hit: Dictionary = camera.get_world_3d().direct_space_state.intersect_ray(q)
+	var end := origin + fwd * 90.0
+	if not hit.is_empty():
+		end = hit.position
+	var beam_len := origin.distance_to(end)
+	if beam_len < 0.05:
+		laser_beam.visible = false
+		laser_dot.visible = false
+		return
+	var dir := (end - origin) / beam_len
+	var cam_up := camera.global_transform.basis.y
+	var side := dir.cross(cam_up)
+	if side.length_squared() < 1e-6:
+		side = dir.cross(Vector3.RIGHT)
+	side = side.normalized()
+	var plane_up := side.cross(dir).normalized()
+	var beam_basis := Basis(side, plane_up, dir)
+	laser_beam.global_transform = Transform3D(
+			beam_basis.scaled(Vector3(1.0, 1.0, beam_len)), origin)
+	var dot_size := 0.045 + beam_len * 0.0035
+	var dot_basis := camera.global_transform.basis.orthonormalized().scaled(
+			Vector3(dot_size, dot_size, dot_size))
+	laser_dot.global_transform = Transform3D(dot_basis, end + dir * 0.02)
 
 
 func _build_scope_overlay() -> void:

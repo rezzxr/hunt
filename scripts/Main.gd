@@ -13,6 +13,7 @@ const AudioHUDScript := preload("res://scripts/ProceduralAudioAndHUD.gd")
 const DEER_COUNT := 7
 const WOLF_COUNT := 4
 const BEAR_COUNT := 2
+const BOAR_COUNT := 3
 
 var world: Node3D
 var controller: CharacterBody3D
@@ -83,6 +84,8 @@ func _spawn_all_animals() -> void:
 		_spawn_animal("wolf", i, true, false)
 	for i in BEAR_COUNT:
 		_spawn_animal("bear", i, true, false)
+	for i in BOAR_COUNT:
+		_spawn_animal("boar", i, true, false)
 
 
 func _spawn_animal(type: String, index: int, want_visible: bool, boss: bool) -> void:

@@ -70,6 +70,7 @@ var trophy_data: Dictionary = {}
 var last_shot_dist := 0.0
 var last_shot_energy := 0.0
 var attack_cooldown := 0.0
+var _rear_lock := 0.0
 var roar_cooldown := 0.0
 var pack_target := Vector3.ZERO
 var has_pack_target := false
@@ -80,6 +81,8 @@ var rng := RandomNumberGenerator.new()
 var model_root: Node3D
 var skeleton: Skeleton3D
 var anim: AnimationPlayer
+var _biomech: Node = null
+var last_hit_dir := Vector3(0.0, 0.0, -1.0)
 var anim_clip := ""
 var nav: NavigationAgent3D
 var hitbox_areas: Array = []
@@ -211,6 +214,21 @@ func _build_body() -> void:
 			anim.get_animation(clip_attack).loop_mode = Animation.LOOP_NONE
 		anim.play("Idle")
 		anim_clip = "Idle"
+	# срез юбочным краем25м на всех меш-нодах + биомеханика (IK/пружины/рэгдолл)
+	_set_cull_margin(inst, 25.0)
+	_biomech = Node.new()
+	_biomech.set_script(load("res://scripts/AnimalBiomechanics.gd"))
+	_biomech.name = "Biomechanics"
+	add_child(_biomech)
+	_biomech.call("setup", self, skeleton, model_root)
+
+
+func _set_cull_margin(n: Node, margin: float) -> void:
+	"""extra_cull_margin живёт на GeometryInstance3D — обходим все меши тела."""
+	if n is MeshInstance3D:
+		(n as MeshInstance3D).extra_cull_margin = margin
+	for c in n.get_children():
+		_set_cull_margin(c, margin)
 
 
 func _find_skeleton(n: Node) -> Skeleton3D:
@@ -364,6 +382,14 @@ func _enter(new_state: int) -> void:
 	state_timer = 0.0
 	if new_state == State.FEED or new_state == State.WALK:
 		grazing = false
+	if new_state == State.ALERT and animal_type == "deer":
+		if _biomech != null:
+			_biomech.call("on_alarm")
+		if main_ref != null and main_ref.has_method("play_animal_sound"):
+			main_ref.play_animal_sound("deer_snort")
+	if new_state == State.PANIC and animal_type == "boar" \
+			and main_ref != null and main_ref.has_method("play_animal_sound"):
+		main_ref.play_animal_sound("boar_grunt")
 
 
 func hear_gunshot(pos: Vector3, loudness: float) -> void:
@@ -491,6 +517,8 @@ func _play_roar() -> void:
 	if main_ref != null and main_ref.has_method("play_animal_sound"):
 		var kind := "bear_roar" if animal_type == "bear" else "wolf_howl"
 		main_ref.play_animal_sound(kind)
+	if animal_type == "bear" and anim != null and anim.has_animation("Rear"):
+		_rear_lock = 1.6
 
 
 func _hunt_target() -> Vector3:
@@ -542,7 +570,7 @@ func _land_attack() -> void:
 	var dmg := 18.0
 	if animal_type == "bear":
 		dmg = 38.0
-	if player != null and global_position.distance_to(player.global_position) < _attack_range() + 1.7:
+	if player != null and global_position.distance_to(player.global_position) <= _attack_range():
 		if player.has_method("can_take_hit") and player.can_take_hit():
 			player.take_damage(dmg)
 			if player.has_method("notify_hit_landed"):
@@ -552,7 +580,7 @@ func _land_attack() -> void:
 			return
 	if main_ref != null and main_ref.get("animals") != null:
 		var prey: Node = null
-		var best_d := _attack_range() + 1.7
+		var best_d := _attack_range()
 		for a in main_ref.animals:
 			if a == self or not is_instance_valid(a) or a.is_dead():
 				continue
@@ -600,6 +628,7 @@ func _physics_process(delta: float) -> void:
 			if state_timer > rng.randf_range(7.0, 11.0):
 				enter_calm()
 		State.PANIC:
+			attack_cooldown = maxf(0.0, attack_cooldown - delta)
 			speed = _max_speed() * (0.75 + 0.25 * stamina / 100.0)
 			flee_timer -= delta
 			if flee_timer <= 0.0 or global_position.distance_to(flee_target) < 6.0:
@@ -613,6 +642,12 @@ func _physics_process(delta: float) -> void:
 				var dp := global_position.distance_to(player.global_position)
 				if state_timer > 16.0 and dp > 120.0:
 					enter_calm()
+				# кабан-таран: испуганный кабан разворачивается и бьёт клыками
+				if animal_type == "boar" and attack_cooldown <= 0.0 \
+						and dp < 6.5 and stamina > 18.0:
+					attack_cooldown = 4.5
+					attack_landed = false
+					_enter(State.ATTACK)
 		State.WOUNDED:
 			var threat := false
 			if player != null:
@@ -676,6 +711,15 @@ func _physics_process(delta: float) -> void:
 			else:
 				speed = _max_speed() * 0.86
 				desired = _steer(ht)
+				# фланговая охота: волки заходят с чередующихся боков, не лбом
+				if animal_type == "wolf" and hd > 7.0:
+					var flank_side := (ht - global_position).cross(Vector3.UP)
+					if flank_side.length_squared() > 0.01:
+						flank_side = flank_side.normalized()
+						var flank_sign := 1.0
+						if int(String(name).split("_")[-1]) % 2 == 0:
+							flank_sign = -1.0
+						desired = _steer(ht + flank_side * flank_sign * 9.0)
 				stamina = minf(100.0, stamina + 5.0 * delta)
 				if state_timer > 26.0:
 					has_pack_target = false
@@ -683,11 +727,26 @@ func _physics_process(delta: float) -> void:
 		State.ATTACK:
 			speed = 0.0
 			desired = Vector3.ZERO
-			if not attack_landed and state_timer > 0.35:
+			if animal_type == "boar":
+				# таран: рывок клыками к цели, урон строго при контакте <=2.8м
+				if player != null and state_timer < 1.1:
+					desired = _steer(player.global_position)
+					speed = 8.0
+					if not attack_landed \
+							and global_position.distance_to(player.global_position) <= 2.8:
+						attack_landed = true
+						_land_attack()
+				elif not attack_landed:
+					attack_landed = true
+					_land_attack()
+			elif not attack_landed and state_timer > 0.35:
 				attack_landed = true
 				_land_attack()
 			if state_timer > 0.95:
-				_enter(State.HUNT)
+				if animal_type == "boar":
+					_enter(State.PANIC)
+				else:
+					_enter(State.HUNT)
 		State.DEAD:
 			speed = 0.0
 			desired = Vector3.ZERO
@@ -772,7 +831,10 @@ func _update_animation(delta: float) -> void:
 		return
 	var clip := "Idle"
 	var hspeed := Vector2(velocity.x, velocity.z).length()
-	if state == State.DEAD:
+	_rear_lock = maxf(0.0, _rear_lock - delta)
+	if _rear_lock > 0.0 and state != State.DEAD and anim.has_animation("Rear"):
+		clip = "Rear"
+	elif state == State.DEAD:
 		clip = "Death"
 	elif state == State.ATTACK and clip_attack != "":
 		clip = clip_attack
@@ -908,13 +970,14 @@ func _sense(dt: float) -> void:
 
 
 # ================================================================= урон и смерть
-func apply_hit(region: String, dmg: float, _dir: Vector3, _pos: Vector3,
+func apply_hit(region: String, dmg: float, dir: Vector3, _pos: Vector3,
 		shot_dist: float = 0.0, shot_energy: float = 0.0) -> void:
 	if state == State.DEAD:
 		return
 	last_hit_region = region
 	last_shot_dist = shot_dist
 	last_shot_energy = shot_energy
+	last_hit_dir = dir
 	match region:
 		"brain":
 			health = 0.0
@@ -931,6 +994,10 @@ func apply_hit(region: String, dmg: float, _dir: Vector3, _pos: Vector3,
 	if health <= 0.0:
 		_die()
 		return
+	# нелетальное ранение:35% — хромота на случайную ногу
+	if _biomech != null and rng.randf() < 0.35:
+		var sides := ["FL", "FR", "BL", "BR"]
+		_biomech.call("set_lame", sides[rng.randi_range(0, 3)])
 	alertness = 3.0
 	detect_level = maxf(detect_level, 1.3)
 	if player != null:
@@ -957,6 +1024,8 @@ func _die() -> void:
 	_enter(State.DEAD)
 	velocity = Vector3.ZERO
 	collision_layer = 0
+	if _biomech != null and is_instance_valid(_biomech):
+		_biomech.call("start_ragdoll", last_hit_dir, last_shot_energy)
 	for a in hitbox_areas:
 		a.monitorable = false
 	var mult := 1.0
