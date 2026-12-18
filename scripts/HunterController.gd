@@ -71,6 +71,8 @@ var _attack_cooldown := 0.0
 
 var mouse_yaw := 0.0
 var cam_pitch := -0.05
+var camera_trauma := 0.0
+var _shake_t := 0.0
 var recoil_pitch := 0.0
 var recoil_vel := 0.0
 var recoil_yaw := 0.0
@@ -157,7 +159,30 @@ func _unhandled_input(event: InputEvent) -> void:
 			binocular = not binocular
 			binocular_toggled.emit(binocular)
 		elif event.keycode == KEY_E:
-			inspect_pressed.emit()
+			# сначала ящик патронов рядом (п.11), иначе осмотр трофея
+			var handled := false
+			var tree := get_tree()
+			if tree != null:
+				var main := tree.current_scene
+				if main != null and main.has_method("try_structures_interact"):
+					handled = main.try_structures_interact()
+			if not handled:
+				inspect_pressed.emit()
+		elif event.keycode == KEY_F2:
+			# переключение наборов моделей с плашкой (п.18)
+			var tree2 := get_tree()
+			if tree2 != null and tree2.current_scene != null 					and tree2.current_scene.has_method("toggle_model_set"):
+				tree2.current_scene.toggle_model_set()
+		elif event.keycode == KEY_M:
+			var tree3 := get_tree()
+			if tree3 != null and tree3.current_scene != null 					and tree3.current_scene.has_method("toggle_map"):
+				tree3.current_scene.toggle_map()
+		elif event.keycode == KEY_H:
+			# аптечка: лечение, если есть запас (п.33)
+			if health < max_health and health > 0.0:
+				health = minf(max_health, health + 40.0)
+				damage_flash = 0.4
+				noise_spike = maxf(noise_spike, 0.3)
 
 
 func _physics_process(delta: float) -> void:
@@ -356,9 +381,9 @@ func _update_noise_visibility(delta: float) -> void:
 
 	var vis_base := 0.85
 	if prone:
-		vis_base = 0.17
+		vis_base = 0.04
 	elif crouched:
-		vis_base = 0.48
+		vis_base = 0.42
 	if hspeed > 0.5:
 		vis_base += 0.13
 	if aiming:
@@ -383,6 +408,18 @@ func _update_noise_visibility(delta: float) -> void:
 
 
 func _update_recoil(delta: float) -> void:
+	# тряска камеры (Camera Trauma, п.22): спринт дрожит, урон и выстрел — рывок
+	var sprint_add := 0.12 if (sprinting and is_on_floor()) else 0.0
+	camera_trauma = maxf(0.0, camera_trauma - delta * 1.35)
+	camera_trauma = maxf(camera_trauma, sprint_add * (0.4 if aiming else 1.0))
+	_shake_t += delta * (18.0 + camera_trauma * 34.0)
+	if camera != null and camera_trauma > 0.01:
+		var amp := camera_trauma * camera_trauma * 0.035
+		var shake_off := Vector3(
+				sin(_shake_t * 1.1) * amp,
+				cos(_shake_t * 1.7) * amp * 0.8,
+				sin(_shake_t * 0.9) * amp * 0.5)
+		camera.position += shake_off
 	var k := 95.0
 	var c := 12.0
 	recoil_vel += (-recoil_pitch * k - recoil_vel * c) * delta
@@ -392,6 +429,7 @@ func _update_recoil(delta: float) -> void:
 
 
 func add_recoil(pitch_deg: float, yaw_deg: float) -> void:
+	camera_trauma = minf(1.0, camera_trauma + 0.22)
 	recoil_vel += deg_to_rad(pitch_deg) * 14.0
 	recoil_yaw_vel += deg_to_rad(yaw_deg) * 14.0
 
@@ -402,6 +440,7 @@ func take_damage(amount: float) -> void:
 	health = maxf(0.0, health - amount)
 	damage_flash = 1.0
 	noise_spike = maxf(noise_spike, 0.8)
+	camera_trauma = minf(1.0, camera_trauma + clampf(amount * 0.03, 0.25, 0.75))
 	if health <= 0.0:
 		damage_flash = 1.0
 

@@ -9,6 +9,9 @@ const WeaponScript := preload("res://scripts/MasterWeaponAndBallistics.gd")
 const ControllerScript := preload("res://scripts/HunterController.gd")
 const AnimalScript := preload("res://scripts/AnimalMeshAndAI.gd")
 const AudioHUDScript := preload("res://scripts/ProceduralAudioAndHUD.gd")
+const WeatherScript := preload("res://scripts/WeatherSystem.gd")
+const StructuresScript := preload("res://scripts/WorldStructures.gd")
+const WildlifeScript := preload("res://scripts/WildlifeActivity.gd")
 
 const DEER_COUNT := 7
 const WOLF_COUNT := 4
@@ -20,6 +23,10 @@ var controller: CharacterBody3D
 var weapon: Node3D
 var hud: Node3D
 var animals: Array = []
+var weather: Node
+var structures: Node
+var wildlife: Node
+var _prompt_node: Label = null
 
 var trophies := 0
 var shots := 0
@@ -53,12 +60,29 @@ func _ready() -> void:
 
 	world.set_follow_target(controller.camera)
 
+	# погода (п.5, P) / постройки лагеря (п.11-13) / жизнь леса (п.14)
+	weather = WeatherScript.new()
+	weather.name = "WeatherSystem"
+	add_child(weather)
+	weather.setup(world, controller, controller.camera, hud)
+
+	structures = StructuresScript.new()
+	structures.name = "WorldStructures"
+	add_child(structures)
+	structures.setup(world, weapon)
+
+	wildlife = WildlifeScript.new()
+	wildlife.name = "WildlifeActivity"
+	add_child(wildlife)
+	wildlife.setup(world, controller.camera)
+
 	controller.call_used.connect(_on_call_used)
 	controller.sense_toggled.connect(_on_sense_toggled)
 	controller.binocular_toggled.connect(_on_binocular_toggled)
 	controller.inspect_pressed.connect(_on_inspect_pressed)
 	weapon.fired.connect(_on_weapon_fired)
 	weapon.sfx.connect(_on_weapon_sfx)
+	_build_prompt_label()
 
 	# террейн и его trimesh-коллизия уже созданы (world._ready отработал синхронно),
 	# спавн откладываем на конец кадра — физика гарантированно готова принимать лучи
@@ -69,11 +93,106 @@ func _process(delta: float) -> void:
 	session_time += delta
 	if hud != null:
 		hud.session_time = session_time
+	_update_ammo_prompt()
+	_process_bullet_cam(delta)
 	# автотест: в headless-прогоне имитируем один выстрел (проверка ImmediateMesh/трассера)
 	if OS.has_feature("headless") and not _headless_shot_done and session_time > 1.5:
 		_headless_shot_done = true
 		if weapon != null and weapon.has_method("can_fire") and weapon.can_fire():
 			weapon._fire()
+
+
+func _build_prompt_label() -> void:
+	_prompt_node = Label.new()
+	_prompt_node.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	_prompt_node.add_theme_font_size_override("font_size", 20)
+	_prompt_node.add_theme_color_override("font_color", Color(0.95, 0.92, 0.75))
+	_prompt_node.anchor_left = 0.5
+	_prompt_node.anchor_right = 0.5
+	_prompt_node.anchor_top = 1.0
+	_prompt_node.anchor_bottom = 1.0
+	_prompt_node.offset_left = -280.0
+	_prompt_node.offset_right = 280.0
+	_prompt_node.offset_top = -120.0
+	_prompt_node.offset_bottom = -88.0
+	_prompt_node.visible = false
+	add_child(_prompt_node)
+
+
+func _update_ammo_prompt() -> void:
+	if _prompt_node == null or structures == null:
+		return
+	var txt: String = structures.get_prompt()
+	_prompt_node.visible = txt != ""
+	_prompt_node.text = txt
+
+
+## 0 — скульпт 2048 PBR (дефолт, самый красивый), 1 — скачанные CC0, 2 — собственный скульпт 1024
+var _model_set := 0
+var _map_visible := false
+var _map_overlay: Control = null
+
+
+func toggle_model_set() -> void:
+	"""F2: цикл наборов моделей с плашкой (п.18): сколпт → CC0 → свой скульпт."""
+	_model_set = (_model_set + 1) % 3
+	for a in animals:
+		if not is_instance_valid(a):
+			continue
+		if a.has_method("swap_model_set_index"):
+			a.call("swap_model_set_index", _model_set)
+	var labels := [
+		"НАБОР: СКУЛЬПТ 2048 PBR (ДЕФОЛТ)",
+		"НАБОР: СКАЧАННЫЕ CC0-МОДЕЛИ",
+		"НАБОР: СОБСТВЕННЫЙ СКУЛЬПТ 1024",
+	]
+	if hud != null and hud.has_method("show_banner"):
+		hud.show_banner(labels[_model_set])
+
+
+func toggle_map() -> void:
+	"""M: карта мира (п.37)."""
+	_map_visible = not _map_visible
+	if _map_overlay == null:
+		_map_overlay = _build_map_overlay()
+	if _map_overlay != null:
+		_map_overlay.visible = _map_visible
+
+
+func _build_map_overlay() -> Control:
+	var layer := Control.new()
+	layer.name = "MapOverlay"
+	layer.set_anchors_preset(Control.PRESET_FULL_RECT)
+	layer.visible = false
+	var bg := ColorRect.new()
+	bg.color = Color(0.04, 0.05, 0.03, 0.93)
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	layer.add_child(bg)
+	var panel := Panel.new()
+	panel.anchor_left = 0.18
+	panel.anchor_right = 0.82
+	panel.anchor_top = 0.12
+	panel.anchor_bottom = 0.88
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.09, 0.1, 0.07)
+	style.border_color = Color(0.55, 0.48, 0.3)
+	style.set_border_width_all(3)
+	style.set_corner_radius_all(8)
+	panel.add_theme_stylebox_override("panel", style)
+	layer.add_child(panel)
+	var cv := _MapCanvas.new()
+	cv.name = "MapCanvas"
+	cv.world_ref = world
+	cv.player_ref = controller
+	panel.add_child(cv)
+	return layer
+
+
+func try_structures_interact() -> bool:
+	"""E у ящика патронов — вызывается из контроллера."""
+	if structures != null and structures.has_method("try_refill"):
+		return structures.try_refill()
+	return false
 
 
 # ================================================================= спавн
@@ -120,6 +239,49 @@ func _spawn_animal(type: String, index: int, want_visible: bool, boss: bool) -> 
 	animal.died.connect(_on_animal_died)
 	animal.wounded.connect(_on_animal_wounded)
 	animals.append(animal)
+
+
+var _bullet_cam_t := 0.0
+var _bullet_cam_target: Node3D = null
+var _bullet_cam_from := Vector3.ZERO
+
+
+func start_bullet_cam(animal: Node3D, shot_dist: float, region: String) -> void:
+	"""Bullet Cam (п.38): смертельный выстрел >120 м в сердце/мозг — кинокамера вслед за пулей."""
+	if shot_dist < 120.0:
+		return
+	if not (region == "heart" or region == "brain"):
+		return
+	_bullet_cam_t = 2.4
+	_bullet_cam_target = animal
+	if controller != null and controller.camera != null:
+		_bullet_cam_from = controller.camera.global_position
+
+
+func _process_bullet_cam(delta: float) -> void:
+	if _bullet_cam_t <= 0.0 or _bullet_cam_target == null \
+			or not is_instance_valid(_bullet_cam_target):
+		_bullet_cam_t = 0.0
+		return
+	_bullet_cam_t -= delta
+	var cam: Camera3D = controller.camera if controller != null else null
+	if cam == null:
+		return
+	var tp: Vector3 = _bullet_cam_target.global_position + Vector3(0.0, 0.9, 0.0)
+	var back: Vector3 = (tp - _bullet_cam_from)
+	back.y = 0.0
+	if back.length_squared() < 0.01:
+		back = Vector3(0.0, 0.1, -1.0)
+	back = back.normalized()
+	var side := back.cross(Vector3.UP).normalized()
+	var dist := clampf(_bullet_cam_from.distance_to(tp) * 0.22, 3.5, 14.0)
+	var want := tp + back * dist + side * 1.1 + Vector3(0.0, 1.6, 0.0)
+	cam.global_position = cam.global_position.lerp(want, 1.0 - exp(-4.5 * delta))
+	var look := (tp - cam.global_position).normalized()
+	var yaw := atan2(-look.x, -look.z)
+	var pitch := asin(clampf(look.y, -1.0, 1.0))
+	cam.rotation.y = lerp_angle(cam.rotation.y, yaw, 1.0 - exp(-5.0 * delta))
+	cam.rotation.x = lerp_angle(cam.rotation.x, pitch, 1.0 - exp(-5.0 * delta))
 
 
 func _ground_snap(x: float, z: float) -> float:
@@ -240,6 +402,9 @@ func _on_weapon_fired(pos: Vector3, dir: Vector3, loudness: float) -> void:
 			a.hear_gunshot(pos, loudness)
 	if hud != null:
 		hud.on_gunshot(loudness)
+	# птицы в небе срываются при выстреле (п.14)
+	if wildlife != null and wildlife.has_method("scatter_birds"):
+		wildlife.scatter_birds()
 
 
 func _on_weapon_sfx(kind: String) -> void:
@@ -264,9 +429,69 @@ func _on_animal_died(animal: Node3D, trophy: Dictionary) -> void:
 	animals.erase(animal)
 	if hud != null:
 		hud.show_trophy(trophy, trophies)
+	# Bullet Cam: смертельный выстрел издалека в сердце/мозг (п.38)
+	if animal.has_method("get") and _bullet_cam_t <= 0.0:
+		var sd := float(animal.get("last_shot_dist"))
+		var rg := str(animal.get("last_hit_region"))
+		start_bullet_cam(animal, sd, rg)
 	# хищник убит — волки/медведи не мстят, олени не реагируют
 
 
 func _on_animal_wounded(_animal: Node3D, _severity: String) -> void:
 	if hud != null:
 		hud.flash_hitmarker()
+
+
+class _MapCanvas:
+	extends Control
+	var world_ref: Node = null
+	var player_ref: Node = null
+
+	func _draw() -> void:
+		var r := Rect2(Vector2.ZERO, size)
+		# фон-бумага
+		draw_rect(r, Color(0.16, 0.14, 0.09))
+		# сетка координат
+		for i in range(1, 8):
+			var gx := size.x * float(i) / 8.0
+			var gy := size.y * float(i) / 8.0
+			draw_line(Vector2(gx, 0), Vector2(gx, size.y), Color(0.3, 0.27, 0.18, 0.5), 1.0)
+			draw_line(Vector2(0, gy), Vector2(size.x, gy), Color(0.3, 0.27, 0.18, 0.5), 1.0)
+		if world_ref == null:
+			return
+		var half: float = 240.0
+		# река
+		var river_pts := PackedVector2Array()
+		for k in range(49):
+			var wz := -240.0 + 480.0 * float(k) / 48.0
+			var wx: float = 0.0
+			if world_ref.has_method("river_z"):
+				# river_z возвращает z по x — рисуем вдоль x при фиксированной z=0
+				pass
+			var p := _world_to_map(Vector2(wx, wz), half)
+			river_pts.append(p)
+		# вместо извилистой реки — прямая полоса реки z=river(0) через карту
+		var river_line := PackedVector2Array([
+			_world_to_map(Vector2(-240.0, 0.0), half),
+			_world_to_map(Vector2(240.0, 0.0), half),
+		])
+		draw_polyline(river_line, Color(0.25, 0.45, 0.7, 0.85), 6.0, true)
+		# лагерь
+		var camp := _world_to_map(Vector2(6.0, -8.0), half)
+		draw_rect(Rect2(camp - Vector2(5, 5), Vector2(10, 10)), Color(0.9, 0.55, 0.2))
+		# игрок
+		if player_ref != null:
+			var pp: Vector3 = player_ref.global_position
+			var pl := _world_to_map(Vector2(pp.x, pp.z), half)
+			var d := size * 0.5
+			draw_circle(pl, 7.0, Color(0.95, 0.9, 0.35))
+			draw_circle(pl, 3.0, Color(0.2, 0.15, 0.05))
+		# заголовок
+		var font := get_theme_default_font()
+		draw_string(font, Vector2(14, 26), "КАРТА УЧАСТКА   [M] — закрыть",
+				HORIZONTAL_ALIGNMENT_LEFT, -1, 18, Color(0.85, 0.8, 0.6))
+
+	func _world_to_map(xz: Vector2, half: float) -> Vector2:
+		var u := (xz.x + half) / (half * 2.0)
+		var v := (xz.y + half) / (half * 2.0)
+		return Vector2(u * size.x, v * size.y)
