@@ -197,37 +197,110 @@ func try_structures_interact() -> bool:
 
 # ================================================================= спавн
 func _spawn_all_animals() -> void:
-	for i in DEER_COUNT:
-		_spawn_animal("deer", i, true, i == 0)
-	for i in WOLF_COUNT:
-		_spawn_animal("wolf", i, true, false)
-	for i in BEAR_COUNT:
-		_spawn_animal("bear", i, true, false)
-	for i in BOAR_COUNT:
-		_spawn_animal("boar", i, true, false)
+	"""Железной спавн (п.3 ТЗ): 5-6 оленей + пара кабанов/волков РОВНО перед взглядом игрока."""
+	var eye := _player_eye()
+	var fwd: Vector3 = -controller.camera.global_transform.basis.z
+	fwd.y = 0.0
+	if fwd.length_squared() < 0.01:
+		fwd = Vector3(0.0, 0.0, -1.0)
+	fwd = fwd.normalized()
+	print("PLAYER EYE AT: ", eye, " FWD: ", fwd)
+	# раскладка: олени — дуга 40-90м, кабаны/волки — фланги
+	var jobs: Array = []
+	for i in 6:
+		var ang := deg_to_rad(-26.0 + float(i) * 10.5)
+		var dist := 48.0 + float(i) * 9.0
+		jobs.append(["deer", i, ang, dist, i == 0])
+	for i in 2:
+		var ang := deg_to_rad(-46.0 if i == 0 else 46.0)
+		var dist := 58.0 + float(i) * 20.0
+		jobs.append(["boar", i, ang, dist, false])
+	for i in 2:
+		var ang := deg_to_rad(-68.0 if i == 0 else 68.0)
+		var dist := 72.0 + float(i) * 16.0
+		jobs.append(["wolf", i, ang, dist, false])
+	var spawned := 0
+	for job in jobs:
+		var jtype: String = job[0]
+		var jidx: int = job[1]
+		var jang: float = job[2]
+		var jdist: float = job[3]
+		var jboss: bool = job[4]
+		# поворачиваем угол от взгляда в мировые координаты
+		var ca := cos(jang)
+		var sa := sin(jang)
+		var dir := Vector3(fwd.x * ca - fwd.z * sa, 0.0, fwd.x * sa + fwd.z * ca)
+		var base := eye + dir * jdist
+		# несколько кандидатов вокруг базовой точки
+		var pos := Vector3.INF
+		for k in 30:
+			var ox := rng.randf_range(-12.0, 12.0)
+			var oz := rng.randf_range(-12.0, 12.0)
+			var px := base.x + ox
+			var pz := base.z + oz
+			if absf(px) > WorldScript.WORLD_SIZE * 0.5 - 8.0:
+				continue
+			if absf(pz) > WorldScript.WORLD_SIZE * 0.5 - 8.0:
+				continue
+			var h := _ground_snap(px, pz)
+			if h < WorldScript.WATER_LEVEL + 0.5 or h > 34.0:
+				continue
+			# не внутри ствола (крона не мешает)
+			var hit_t: Dictionary = world.tree_hit_test(Vector3(px, h + 0.8, pz))
+			if not hit_t.is_empty() and hit_t.get("kind", "") == "wood":
+				continue
+			pos = Vector3(px, h + 0.05, pz)
+			break
+		if pos == Vector3.INF:
+			# фолбэк: спираль впереди по взгляду
+			for k in 40:
+				var ang2 := rng.randf_range(-0.7, 0.7)
+				var dist2 := rng.randf_range(42.0, 95.0)
+				var ca2 := cos(ang2)
+				var sa2 := sin(ang2)
+				var dir2 := Vector3(fwd.x * ca2 - fwd.z * sa2, 0.0, fwd.x * sa2 + fwd.z * ca2)
+				var px2 := eye.x + dir2.x * dist2
+				var pz2 := eye.z + dir2.z * dist2
+				var h2 := _ground_snap(px2, pz2)
+				if h2 < WorldScript.WATER_LEVEL + 0.5 or h2 > 34.0:
+					continue
+				var hit2: Dictionary = world.tree_hit_test(Vector3(px2, h2 + 0.8, pz2))
+				if not hit2.is_empty() and hit2.get("kind", "") == "wood":
+					continue
+				pos = Vector3(px2, h2 + 0.05, pz2)
+				break
+		if pos == Vector3.INF:
+			# последний рубеж: точка на трассе взгляда без фильтров (только земля/вода)
+			var px3 := eye.x + fwd.x * 55.0
+			var pz3 := eye.z + fwd.z * 55.0
+			var h3 := _ground_snap(px3, pz3)
+			if h3 < WorldScript.WATER_LEVEL + 0.3:
+				h3 = WorldScript.height_at(px3, pz3)
+			pos = Vector3(px3, h3 + 0.05, pz3)
+		# железная проверка: 40-100м строго перед взглядом
+		var rel := Vector3(pos.x - eye.x, 0.0, pos.z - eye.z)
+		var dxy := rel.length()
+		if dxy < 40.0 or dxy > 100.0 or rel.dot(fwd) <= 0.0:
+			var clamped := eye + fwd * clampf(dxy, 42.0, 95.0)
+			var ch := _ground_snap(clamped.x, clamped.z)
+			if ch >= WorldScript.WATER_LEVEL + 0.5 and ch <= 30.0 \
+					and world.tree_hit_test(Vector3(clamped.x, ch + 1.0, clamped.z)).is_empty():
+				pos = Vector3(clamped.x, ch + 0.05, clamped.z)
+			else:
+				push_warning("SPAWN REJECT %s #%d dist=%.1f" % [jtype, jidx, dxy])
+				continue
+		if not _spawn_one(jtype, jidx, pos, jboss):
+			continue
+		spawned += 1
+	print("SPAWNED TOTAL: ", spawned, " / ", jobs.size())
 
 
-func _spawn_animal(type: String, index: int, want_visible: bool, boss: bool) -> void:
-	var pos := Vector3.INF
+func _spawn_one(type: String, index: int, pos: Vector3, boss: bool) -> bool:
+	var d := _player_eye() - pos
+	d.y = 0.0
 	var yaw := rng.randf_range(0.0, TAU)
-	if want_visible:
-		var vis := _pick_visible_spawn_point(50.0, 150.0)
-		if vis == Vector3.INF:
-			vis = _pick_visible_spawn_point(40.0, 120.0)
-		if vis != Vector3.INF:
-			pos = vis
-			var d := _player_eye() - pos
-			d.y = 0.0
-			if d.length_squared() > 0.04:
-				yaw = atan2(-d.x, -d.z)
-	if pos == Vector3.INF:
-		pos = _pick_spawn_point()
-	if pos == Vector3.INF:
-		return
-	# железная посадка: физический луч сверху вниз → реальная точка земли
-	pos.y = _ground_snap(pos.x, pos.z) + 0.05
-	if pos.y < WorldScript.WATER_LEVEL + 0.3:
-		return
+	if d.length_squared() > 0.04:
+		yaw = atan2(-d.x, -d.z)
 	var animal := AnimalScript.new()
 	animal.name = "%s_%d" % [type, index]
 	animal.animal_type = type
@@ -236,9 +309,44 @@ func _spawn_animal(type: String, index: int, want_visible: bool, boss: bool) -> 
 	animal.position = pos
 	animal.rotation.y = yaw
 	add_child(animal)
+	# НИКОГДА не исчезать (п.3 ТЗ): margin на всех визуальных узлах
+	_apply_cull_margin(animal, 100.0)
+	# принудительная посадка на землю после добавления в дерево
+	animal._snap_to_ground()
+	pos = animal.global_position
 	animal.died.connect(_on_animal_died)
 	animal.wounded.connect(_on_animal_wounded)
 	animals.append(animal)
+	var verts := _count_animal_verts(animal)
+	print("SPAWNED %s AT: " % type.to_upper(), pos, " verts=", verts, " boss=", boss)
+	return true
+
+
+func _apply_cull_margin(root: Node, margin: float) -> void:
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		var vi := n as VisualInstance3D
+		if vi != null:
+			vi.extra_cull_margin = margin
+		for c in n.get_children():
+			stack.append(c)
+
+
+func _count_animal_verts(animal: Node3D) -> int:
+	var total := 0
+	var stack: Array[Node] = [animal]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		var mi := n as MeshInstance3D
+		if mi != null and mi.mesh != null:
+			for si in mi.mesh.get_surface_count():
+				var arr := mi.mesh.surface_get_arrays(si)
+				if arr.size() > 0 and arr[0] is PackedVector3Array:
+					total += (arr[0] as PackedVector3Array).size()
+		for c in n.get_children():
+			stack.append(c)
+	return total
 
 
 var _bullet_cam_t := 0.0

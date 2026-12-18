@@ -9,7 +9,7 @@ signal fired(pos: Vector3, dir: Vector3, loudness: float)
 signal sfx(kind: String)
 
 const BulletScript := preload("res://scripts/Bullet3D.gd")
-const RifleScene := preload("res://assets/models/rifle.glb")
+const RifleScene := preload("res://assets/models_cc0/rifle.glb")
 
 const BASE_FOV := 76.0
 const BINOCULAR_FOV := 7.6
@@ -283,7 +283,18 @@ func _update_flash(delta: float) -> void:
 
 
 func _update_bolt(delta: float) -> void:
-	if not bolt_active:
+	if not bolt_active or bolt_mesh == null:
+		if bolt_active and bolt_mesh == null:
+			# без затвора — просто выбрасываем гильзу по таймеру
+			bolt_t += delta
+			if not bolt_ejected and bolt_t > 0.12:
+				bolt_ejected = true
+				_eject_casing()
+				sfx.emit("bolt")
+			if bolt_t >= BOLT_TIME:
+				bolt_active = false
+				bolt_t = 0.0
+				bolt_ejected = false
 		return
 	bolt_t += delta
 	var u := clampf(bolt_t / BOLT_TIME, 0.0, 1.0)
@@ -381,17 +392,21 @@ func _update_overlay(delta: float) -> void:
 func _build_viewmodel() -> void:
 	var inst: Node = RifleScene.instantiate()
 	var body := _find_named_mesh(inst, "rifle")
-	var bolt_node := _find_named_mesh(inst, "rifle_bolt")
-	var casing_node := _find_named_mesh(inst, "casing")
-	if body == null or bolt_node == null or casing_node == null:
-		push_error("rifle.glb: узлы rifle / rifle_bolt / casing не найдены")
+	if body == null:
+		# fallback: первый MeshInstance3D с ненулевым мешем
+		body = _find_any_mesh(inst)
+	if body == null:
+		push_error("rifle.glb: MeshInstance3D не найден")
 		inst.free()
 		return
-	casing_mesh = casing_node.mesh
-	var cparent := casing_node.get_parent()
-	if cparent != null:
-		cparent.remove_child(casing_node)
-	casing_node.free()
+	var bolt_node := _find_named_mesh(inst, "rifle_bolt")
+	var casing_node := _find_named_mesh(inst, "casing")
+	if casing_node != null:
+		casing_mesh = casing_node.mesh
+		var cparent := casing_node.get_parent()
+		if cparent != null:
+			cparent.remove_child(casing_node)
+		casing_node.free()
 	var host := body.get_parent()
 	if host != null:
 		host.remove_child(body)
@@ -400,11 +415,22 @@ func _build_viewmodel() -> void:
 	body_mesh.name = "WeaponBody"
 	body_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(body_mesh)
-	bolt_mesh = bolt_node
-	bolt_mesh.name = "Bolt"
-	bolt_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	if bolt_node != null:
+		bolt_mesh = bolt_node
+		bolt_mesh.name = "Bolt"
+		bolt_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		_premium_materials(bolt_mesh)
 	_premium_materials(body_mesh)
-	_premium_materials(bolt_mesh)
+
+
+func _find_any_mesh(root: Node) -> MeshInstance3D:
+	if root is MeshInstance3D and (root as MeshInstance3D).mesh != null:
+		return root as MeshInstance3D
+	for c in root.get_children():
+		var f := _find_any_mesh(c)
+		if f != null:
+			return f
+	return null
 
 
 func _premium_materials(root: Node) -> void:

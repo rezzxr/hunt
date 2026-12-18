@@ -14,10 +14,16 @@ const DAY_LENGTH := 600.0
 
 const L_WORLD := 1
 
-const PineScene := preload("res://assets/models/pine_tree.glb")
-const BirchScene := preload("res://assets/models/birch_tree.glb")
-const BushScene := preload("res://assets/models/bush.glb")
-const RockScene := preload("res://assets/models/rock.glb")
+const PineScene := preload("res://assets/models_cc0/pine_1.glb")
+const Pine2Scene := preload("res://assets/models_cc0/pine_2.glb")
+const BirchScene := preload("res://assets/models_cc0/birch_1.glb")
+const Birch2Scene := preload("res://assets/models_cc0/birch_3.glb")
+const OakScene := preload("res://assets/models_cc0/oak_1.glb")
+const MapleScene := preload("res://assets/models_cc0/maple_2.glb")
+const BushScene := preload("res://assets/models_cc0/bush_large.glb")
+const Bush2Scene := preload("res://assets/models_cc0/bush.glb")
+const RockScene := preload("res://assets/models_cc0/rock_1.glb")
+const Rock2Scene := preload("res://assets/models_cc0/rock_2.glb")
 const FallenLogScene := preload("res://assets/models/fallen_log.glb")
 
 # ---------------------------------------------------------------- статик-поле высот
@@ -381,6 +387,9 @@ void sky() {
 	sky.sky_material = _sky_mat
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
+	# тени не глухие чёрные дыры (п.2 ТЗ): небесный ambient + подпорка
+	env.ambient_light_energy = 1.35
+	env.ambient_light_sky_contribution = 1.0
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
 	# SSAO среднего качества — контактные тени у оснований без убийцы FPS
@@ -409,8 +418,8 @@ void sky() {
 
 	# киношный ACES: глубокие тены, тёплый свет, чистые природные оттенки
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.08
-	env.tonemap_white = 1.15
+	env.tonemap_exposure = 1.18
+	env.tonemap_white = 1.2
 
 	env.glow_enabled = true
 	env.glow_intensity = 0.42
@@ -420,9 +429,9 @@ void sky() {
 	env.glow_hdr_scale = 2.0
 
 	env.adjustment_enabled = true
-	env.adjustment_brightness = 1.01
-	env.adjustment_contrast = 1.14
-	env.adjustment_saturation = 1.12
+	env.adjustment_brightness = 1.06
+	env.adjustment_contrast = 1.12
+	env.adjustment_saturation = 1.15
 	env.adjustment_color_correction = null
 
 	env_node.environment = env
@@ -432,8 +441,9 @@ void sky() {
 func _build_light() -> void:
 	sun = DirectionalLight3D.new()
 	sun.name = "SunMoon"
-	sun.light_color = Color(1.0, 0.965, 0.90)
-	sun.light_energy = 1.45
+	sun.light_color = Color(1.0, 0.97, 0.91)
+	# яркое дневное/рассветное солнце (п.2 ТЗ)
+	sun.light_energy = 2.1
 	sun.shadow_enabled = true
 	#2 каскада2048 — чёткие контактные тены камней/лап/винтовки без просадки FPS
 	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
@@ -494,6 +504,10 @@ uniform sampler2D litter_alb : source_color, repeat_enable;
 uniform sampler2D litter_nrm : repeat_enable;
 uniform sampler2D rock_alb : source_color, repeat_enable;
 uniform sampler2D rock_nrm : repeat_enable;
+uniform sampler2D grass_rough : repeat_enable;
+uniform sampler2D soil_rough : repeat_enable;
+uniform sampler2D litter_rough : repeat_enable;
+uniform sampler2D rock_rough : repeat_enable;
 uniform float tri_scale = 0.11;
 uniform float wetline = -1.2;
 uniform float wetness = 0.0;
@@ -572,7 +586,12 @@ void fragment() {
 	float wet = 1.0 - smoothstep(0.0, 1.8, h - wetline);
 	float wetm = clamp(wet + wetness * 0.9, 0.0, 1.0);
 	ALBEDO = alb * mix(1.0, 0.52, wetm);
-	ROUGHNESS = mix(0.94, 0.12, wetm);
+	float rough_base =
+		tri_albedo(grass_rough, wpos, n, tri_scale).r * grass_m +
+		tri_albedo(soil_rough, wpos, n, tri_scale * 1.3).r * soil_m +
+		tri_albedo(litter_rough, wpos, n, tri_scale * 1.6).r * litter_m +
+		tri_albedo(rock_rough, wpos, n, tri_scale * 0.8).r * rock_m;
+	ROUGHNESS = mix(clamp(rough_base, 0.35, 0.98), 0.12, wetm);
 	METALLIC = 0.0;
 	SPECULAR = mix(0.3, 1.0, wetm);
 	NORMAL = (INV_VIEW_MATRIX * vec4(det, 0.0)).xyz;
@@ -587,6 +606,10 @@ void fragment() {
 	terrain_mat.set_shader_parameter("litter_nrm", _tex_litter_normal())
 	terrain_mat.set_shader_parameter("rock_alb", _tex_rock_albedo())
 	terrain_mat.set_shader_parameter("rock_nrm", _tex_rock_normal())
+	terrain_mat.set_shader_parameter("grass_rough", _tex_grass_rough())
+	terrain_mat.set_shader_parameter("soil_rough", _tex_soil_rough())
+	terrain_mat.set_shader_parameter("litter_rough", _tex_litter_rough())
+	terrain_mat.set_shader_parameter("rock_rough", _tex_rock_rough())
 
 	terrain_mi = MeshInstance3D.new()
 	terrain_mi.name = "Terrain"
@@ -961,12 +984,23 @@ func _collect_fern_candidates() -> Array:
 
 func _build_vegetation() -> void:
 	_grass_rng.seed = 0xF00D_5EED
-	var pine_mesh := _glb_mesh(PineScene, "pine_tree")
-	var birch_mesh := _glb_mesh(BirchScene, "birch_tree")
-	var bush_mesh := _glb_mesh(BushScene, "bush")
-	var rock_mesh := _glb_mesh(RockScene, "rock")
+	# CC0-деревья: хвойные (Quaternius), лиственные (Quaternius), кусты, камни
+	var pine_mesh := _glb_mesh(PineScene, "NormalTree_1")
+	var pine2_mesh := _glb_mesh(Pine2Scene, "NormalTree_2")
+	var birch_mesh := _glb_mesh(BirchScene, "BirchTree_1")
+	var birch2_mesh := _glb_mesh(Birch2Scene, "BirchTree_3")
+	var oak_mesh := _glb_mesh(OakScene, "NormalTree_4")
+	var maple_mesh := _glb_mesh(MapleScene, "MapleTree_2")
+	var bush_mesh := _glb_mesh(BushScene, "Bush_Large")
+	var bush2_mesh := _glb_mesh(Bush2Scene, "Bush")
+	var rock_mesh := _glb_mesh(RockScene, "Rock_1")
+	var rock2_mesh := _glb_mesh(Rock2Scene, "Rock_2")
 	var pine_tf: Array = []
+	var pine2_tf: Array = []
 	var birch_tf: Array = []
+	var birch2_tf: Array = []
+	var oak_tf: Array = []
+	var maple_tf: Array = []
 	for cand in _collect_tree_candidates():
 		var fx: float = cand[0]
 		var fz: float = cand[1]
@@ -977,36 +1011,55 @@ func _build_vegetation() -> void:
 		var sy := _grass_rng.randf_range(0.8, 1.25)
 		var b := Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(s, sy, s))
 		var xf := Transform3D(b, Vector3(fx, h - 0.1, fz))
+		var roll := _grass_rng.randf()
 		if f > -0.01:
-			pine_tf.append(xf)
+			# хвойные
+			if roll < 0.55:
+				pine_tf.append(xf)
+			else:
+				pine2_tf.append(xf)
 			_tree_grid_add(fx, fz, h, s, 1.6, 4.2)
 		else:
-			birch_tf.append(xf)
+			# лиственные: берёза/дуб/клён
+			if roll < 0.40:
+				birch_tf.append(xf)
+			elif roll < 0.70:
+				birch2_tf.append(xf)
+			elif roll < 0.88:
+				oak_tf.append(xf)
+			else:
+				maple_tf.append(xf)
 			_tree_grid_add(fx, fz, h, s, 1.5, 4.2)
 		_add_tree_collider(xf, s, sy)
-	_make_multimesh(pine_mesh, pine_tf, [], false, 240.0)
+	_make_multimesh(pine_mesh, pine_tf, [], false, 260.0)
+	_make_multimesh(pine2_mesh, pine2_tf, [], false, 260.0)
 	_make_multimesh(birch_mesh, birch_tf, [], false, 240.0)
+	_make_multimesh(birch2_mesh, birch2_tf, [], false, 240.0)
+	_make_multimesh(oak_mesh, oak_tf, [], false, 240.0)
+	_make_multimesh(maple_mesh, maple_tf, [], false, 240.0)
 	# деревья обязаны отбрасывать тени (крупные силуэты крон)
 	for c in get_children():
 		if c is MultiMeshInstance3D:
 			var mmi_t := c as MultiMeshInstance3D
-			if mmi_t.multimesh != null and mmi_t.multimesh.mesh == pine_mesh:
-				mmi_t.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-			if mmi_t.multimesh != null and mmi_t.multimesh.mesh == birch_mesh:
+			if mmi_t.multimesh != null and mmi_t.multimesh.mesh != null:
 				mmi_t.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 
 	var bush_tf: Array = []
+	var bush2_tf: Array = []
 	for cand in _collect_bush_candidates():
 		var bx: float = cand[0]
 		var bz: float = cand[1]
 		var bh: float = cand[2]
-		var r := _grass_rng.randf_range(1.35, 2.35)
-		var s2 := _grass_rng.randf_range(0.75, 1.3)
-		var yaw2 := _grass_rng.randf_range(0.0, TAU)
-		var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
-		bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
-		bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
-	_make_multimesh(bush_mesh, bush_tf, [], false, 90.0)
+		var byaw := _grass_rng.randf_range(0.0, TAU)
+		var bs := _grass_rng.randf_range(0.7, 1.45)
+		var bb := Basis(Vector3.UP, byaw) * Basis.from_scale(Vector3(bs, _grass_rng.randf_range(0.75, 1.35), bs))
+		var bxf := Transform3D(bb, Vector3(bx, bh - 0.05, bz))
+		if _grass_rng.randf() < 0.55:
+			bush_tf.append(bxf)
+		else:
+			bush2_tf.append(bxf)
+	_make_multimesh(bush_mesh, bush_tf, [], false, 140.0)
+	_make_multimesh(bush2_mesh, bush2_tf, [], false, 140.0)
 
 	# папоротники: мелкий зелёный подлесок с тинтом через instance color
 	var fern_tf: Array = []
@@ -1200,8 +1253,8 @@ void fragment() {
 	grass_mm = MultiMeshInstance3D.new()
 	grass_mm.name = "GrassCarpet"
 	grass_mm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	grass_mm.visibility_range_end = 40.0
-	grass_mm.visibility_range_end_margin = 8.0
+	grass_mm.visibility_range_end = 55.0
+	grass_mm.visibility_range_end_margin = 10.0
 	grass_mm.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(grass_mm)
 	grass_ready = true
@@ -1214,9 +1267,9 @@ func refill_grass(center: Vector3) -> void:
 	grass_center = center
 	var tf: Array = []
 	var tint: Array = []
-	var radius := 48.0
+	var radius := 52.0
 	var attempts := 0
-	while tf.size() < 9000 and attempts < 42000:
+	while tf.size() < 16000 and attempts < 70000:
 		attempts += 1
 		var ang := _grass_rng.randf_range(0.0, TAU)
 		var dist := sqrt(_grass_rng.randf_range(0.0, 1.0)) * radius
@@ -1568,106 +1621,207 @@ func _img_from_func(size: int, fn: Callable) -> Image:
 
 
 func _tex_grass_albedo() -> ImageTexture:
-	var n1 := _nz(0.06, 21)
-	var n2 := _nz(0.35, 22, 3)
-	var img := _img_from_func(256, func(x: int, y: int, s: int) -> Color:
+	var n1 := _nz(0.045, 21, 5)
+	var n2 := _nz(0.28, 22, 4)
+	var n3 := _nz(1.1, 23, 3)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
-		var blade := 0.5 + 0.5 * sin(float(x) * 1.9 + v * 9.0)
-		var dry := maxf(0.0, v2 - 0.66) * 1.7
-		# тёмный чернозём с редкой травой и сухими проплешинами (без кислоты)
-		var g := 0.115 + v * 0.115 + v2 * 0.045 + blade * 0.045 + dry * 0.12
-		var r := 0.095 + v * 0.085 + v2 * 0.04 + blade * 0.015 + dry * 0.17
-		var b := 0.05 + v * 0.045 + dry * 0.025
+		var v3 := n3.get_noise_2d(x, y) * 0.5 + 0.5
+		var blade := 0.5 + 0.5 * sin(float(x) * 1.7 + v * 11.0 + v3 * 4.0)
+		var blade2 := 0.5 + 0.5 * sin(float(y) * 2.3 + v2 * 8.0)
+		var dry := maxf(0.0, v2 - 0.64) * 1.8
+		# лесная земля с густой травой: насыщенный зелёный + чернозём + сухие проплешини
+		var g := 0.14 + v * 0.16 + v2 * 0.05 + blade * 0.07 + blade2 * 0.04 + dry * 0.10
+		var r := 0.10 + v * 0.09 + v2 * 0.045 + blade * 0.02 + dry * 0.19
+		var b := 0.05 + v * 0.05 + v2 * 0.02 + dry * 0.03
+		# мелкие тёмные пятна — глубина покрова
+		if v3 < 0.32:
+			g *= 0.72
+			r *= 0.78
 		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
 
 func _tex_grass_normal() -> ImageTexture:
-	var n := _nz(0.09, 31, 4, FastNoiseLite.TYPE_PERLIN)
+	var n := _nz(0.07, 31, 5, FastNoiseLite.TYPE_PERLIN)
+	var n2 := _nz(0.35, 32, 4, FastNoiseLite.TYPE_PERLIN)
 	var hmap := PackedFloat32Array()
-	hmap.resize(256 * 256)
-	for y in 256:
-		for x in 256:
-			hmap[y * 256 + x] = n.get_noise_2d(x * 1.7, y * 0.6) * 0.5 + 0.5
-	return ImageTexture.create_from_image(_normal_from_height(hmap, 256, 2.6))
+	hmap.resize(1024 * 1024)
+	for y in 1024:
+		for x in 1024:
+			var blade := sin(float(x) * 1.7 + n.get_noise_2d(x, y) * 9.0) * 0.5 + 0.5
+			hmap[y * 1024 + x] = (n.get_noise_2d(x, y) * 0.5 + 0.5) * 0.55 \
+				+ (n2.get_noise_2d(x, y) * 0.5 + 0.5) * 0.25 + blade * 0.2
+	return ImageTexture.create_from_image(_normal_from_height(hmap, 1024, 3.2))
+
+
+func _tex_grass_rough() -> ImageTexture:
+	var n := _nz(0.09, 33, 4)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
+		var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+		var r := 0.82 + v * 0.16
+		return Color(r, r, r, 1.0)
+	)
+	return ImageTexture.create_from_image(img)
 
 
 func _tex_soil_albedo() -> ImageTexture:
-	var n1 := _nz(0.08, 41)
-	var n2 := _nz(0.5, 42, 3)
-	var img := _img_from_func(256, func(x: int, y: int, s: int) -> Color:
+	var n1 := _nz(0.06, 41, 5)
+	var n2 := _nz(0.4, 42, 4)
+	var n3 := _nz(1.4, 43, 3)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
-		# влажный тёмный чернозём
-		var base := 0.135 + v * 0.135 + v2 * 0.075
-		return Color(clampf(base * 1.04, 0, 1), clampf(base * 0.84, 0, 1), clampf(base * 0.60, 0, 1), 1.0)
+		var v3 := n3.get_noise_2d(x, y) * 0.5 + 0.5
+		# влажный чернозём с камешками и корешками
+		var base := 0.12 + v * 0.14 + v2 * 0.08
+		var pebble := 0.0
+		if v3 > 0.78:
+			pebble = (v3 - 0.78) * 3.5
+		var r := base * 1.05 + pebble * 0.28
+		var g := base * 0.82 + pebble * 0.26
+		var b := base * 0.58 + pebble * 0.24
+		if v2 < 0.3:
+			r *= 0.7
+			g *= 0.7
+			b *= 0.75
+		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
 
 func _tex_soil_normal() -> ImageTexture:
-	var n := _nz(0.14, 51, 5, FastNoiseLite.TYPE_PERLIN)
+	var n := _nz(0.1, 51, 5, FastNoiseLite.TYPE_PERLIN)
+	var n2 := _nz(0.45, 52, 4, FastNoiseLite.TYPE_PERLIN)
 	var hmap := PackedFloat32Array()
-	hmap.resize(256 * 256)
-	for y in 256:
-		for x in 256:
-			hmap[y * 256 + x] = n.get_noise_2d(x, y) * 0.5 + 0.5
-	return ImageTexture.create_from_image(_normal_from_height(hmap, 256, 3.4))
+	hmap.resize(1024 * 1024)
+	for y in 1024:
+		for x in 1024:
+			var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+			var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
+			var bump := 0.0
+			if v2 > 0.76:
+				bump = (v2 - 0.76) * 3.0
+			hmap[y * 1024 + x] = v * 0.7 + bump * 0.3
+	return ImageTexture.create_from_image(_normal_from_height(hmap, 1024, 4.0))
+
+
+func _tex_soil_rough() -> ImageTexture:
+	var n := _nz(0.12, 53, 4)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
+		var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+		var r := 0.88 + v * 0.1
+		return Color(r, r, r, 1.0)
+	)
+	return ImageTexture.create_from_image(img)
 
 
 func _tex_litter_albedo() -> ImageTexture:
-	var n1 := _nz(0.05, 61)
-	var n2 := _nz(0.4, 62, 4)
-	var img := _img_from_func(256, func(x: int, y: int, s: int) -> Color:
+	var n1 := _nz(0.04, 61, 5)
+	var n2 := _nz(0.32, 62, 4)
+	var n3 := _nz(1.2, 63, 3)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
+		var v3 := n3.get_noise_2d(x, y) * 0.5 + 0.5
+		# хвоя: иголки + шишки + прелая листва
+		var needle := 0.0
+		if v3 > 0.55:
+			needle = (v3 - 0.55) * 2.0
 		var leaf := 0.0
-		if v2 > 0.62:
-			leaf = (v2 - 0.62) * 2.2
-		var r := 0.18 + v * 0.16 + leaf * 0.34
-		var g := 0.13 + v * 0.1 + leaf * 0.2
-		var b := 0.06 + v * 0.06 + leaf * 0.07
+		if v2 > 0.60:
+			leaf = (v2 - 0.60) * 2.4
+		var r := 0.16 + v * 0.15 + leaf * 0.36 + needle * 0.10
+		var g := 0.115 + v * 0.095 + leaf * 0.20 + needle * 0.07
+		var b := 0.05 + v * 0.055 + leaf * 0.06 + needle * 0.03
+		# тёмные игольчатые пятна
+		if v3 < 0.28:
+			r *= 0.65
+			g *= 0.68
+			b *= 0.7
 		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
 
 func _tex_litter_normal() -> ImageTexture:
-	var n := _nz(0.12, 71, 5, FastNoiseLite.TYPE_PERLIN)
+	var n := _nz(0.09, 71, 5, FastNoiseLite.TYPE_PERLIN)
+	var n2 := _nz(0.5, 72, 4, FastNoiseLite.TYPE_PERLIN)
 	var hmap := PackedFloat32Array()
-	hmap.resize(256 * 256)
-	for y in 256:
-		for x in 256:
-			hmap[y * 256 + x] = n.get_noise_2d(x, y) * 0.5 + 0.5
-	return ImageTexture.create_from_image(_normal_from_height(hmap, 256, 3.0))
+	hmap.resize(1024 * 1024)
+	for y in 1024:
+		for x in 1024:
+			# направленные «иголки»
+			var needle := sin(float(x) * 2.1 + n.get_noise_2d(x * 0.5, y) * 14.0) * 0.5 + 0.5
+			var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+			var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
+			hmap[y * 1024 + x] = v * 0.45 + v2 * 0.25 + needle * 0.3
+	return ImageTexture.create_from_image(_normal_from_height(hmap, 1024, 3.6))
+
+
+func _tex_litter_rough() -> ImageTexture:
+	var n := _nz(0.1, 73, 4)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
+		var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+		var r := 0.9 + v * 0.08
+		return Color(r, r, r, 1.0)
+	)
+	return ImageTexture.create_from_image(img)
 
 
 func _tex_rock_albedo() -> ImageTexture:
-	var n1 := _nz(0.07, 81)
-	var n2 := _nz(0.3, 82, 5)
-	var img := _img_from_func(256, func(x: int, y: int, s: int) -> Color:
+	var n1 := _nz(0.05, 81, 5)
+	var n2 := _nz(0.25, 82, 5)
+	var n3 := _nz(1.0, 83, 3)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
 		var v := n1.get_noise_2d(x, y) * 0.5 + 0.5
 		var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
+		var v3 := n3.get_noise_2d(x, y) * 0.5 + 0.5
+		# трещины + минеральные прожилки + лишайник
 		var crack := 0.0
-		if absf(v - 0.5) < 0.035:
-			crack = 0.5
-		var base := 0.3 + v * 0.24 + v2 * 0.16 - crack * 0.22
-		return Color(clampf(base, 0, 1), clampf(base * 0.99, 0, 1), clampf(base * 0.96, 0, 1), 1.0)
+		if absf(v - 0.5) < 0.03:
+			crack = 0.55
+		var vein := 0.0
+		if absf(v2 - 0.5) < 0.045:
+			vein = 0.35
+		var lichen := 0.0
+		if v3 > 0.72 and v > 0.4:
+			lichen = (v3 - 0.72) * 2.5
+		var base := 0.30 + v * 0.22 + v2 * 0.14 - crack * 0.24 + vein * 0.12
+		var r := base + lichen * 0.05
+		var g := base * 0.98 + lichen * 0.14
+		var b := base * 0.95 + lichen * 0.04
+		return Color(clampf(r, 0, 1), clampf(g, 0, 1), clampf(b, 0, 1), 1.0)
 	)
 	return ImageTexture.create_from_image(img)
 
 
 func _tex_rock_normal() -> ImageTexture:
-	var n := _nz(0.1, 91, 6, FastNoiseLite.TYPE_PERLIN)
-	var n2 := _nz(0.45, 92, 3, FastNoiseLite.TYPE_PERLIN)
+	var n := _nz(0.07, 91, 6, FastNoiseLite.TYPE_PERLIN)
+	var n2 := _nz(0.38, 92, 4, FastNoiseLite.TYPE_PERLIN)
 	var hmap := PackedFloat32Array()
-	hmap.resize(256 * 256)
-	for y in 256:
-		for x in 256:
-			hmap[y * 256 + x] = (n.get_noise_2d(x, y) * 0.5 + 0.5) * 0.8 + (n2.get_noise_2d(x, y) * 0.5 + 0.5) * 0.2
-	return ImageTexture.create_from_image(_normal_from_height(hmap, 256, 4.2))
+	hmap.resize(1024 * 1024)
+	for y in 1024:
+		for x in 1024:
+			var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+			var v2 := n2.get_noise_2d(x, y) * 0.5 + 0.5
+			var crack := 0.0
+			if absf(v - 0.5) < 0.03:
+				crack = 0.6
+			hmap[y * 1024 + x] = v * 0.55 + v2 * 0.3 - crack * 0.45
+	return ImageTexture.create_from_image(_normal_from_height(hmap, 1024, 5.0))
+
+
+func _tex_rock_rough() -> ImageTexture:
+	var n := _nz(0.08, 93, 4)
+	var img := _img_from_func(1024, func(x: int, y: int, sz: int) -> Color:
+		var v := n.get_noise_2d(x, y) * 0.5 + 0.5
+		var r := 0.72 + v * 0.24
+		return Color(r, r, r, 1.0)
+	)
+	return ImageTexture.create_from_image(img)
 
 
 func _tex_ripple_normal() -> ImageTexture:
