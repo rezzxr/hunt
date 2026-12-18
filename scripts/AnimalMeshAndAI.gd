@@ -215,12 +215,89 @@ func _build_body() -> void:
 		anim.play("Idle")
 		anim_clip = "Idle"
 	# срез юбочным краем25м на всех меш-нодах + биомеханика (IK/пружины/рэгдолл)
-	_set_cull_margin(inst, 25.0)
+	_set_cull_margin(inst, 50.0)
 	_biomech = Node.new()
 	_biomech.set_script(load("res://scripts/AnimalBiomechanics.gd"))
 	_biomech.name = "Biomechanics"
 	add_child(_biomech)
 	_biomech.call("setup", self, skeleton, model_root)
+
+
+var _model_set_index := 0
+
+
+func swap_model_set_index(idx: int) -> void:
+	"""F2: 0-сколпт2048, 1-скачанные CC0, 2-собственный сколпт1024 (п.18)."""
+	if idx == _model_set_index:
+		return
+	_model_set_index = idx
+	if model_root == null:
+		return
+	var old: Node = model_root.get_node_or_null("Skin")
+	var path := ""
+	match idx:
+		1:
+			path = "res://assets/models_downloaded/%s.glb" % animal_type
+		2:
+			path = "res://assets/models_sculpted/%s.glb" % animal_type
+		_:
+			match animal_type:
+				"boar":
+					path = "res://assets/models/boar.glb"
+				"wolf":
+					path = "res://assets/models/wolf.glb"
+				"bear":
+					path = "res://assets/models/bear.glb"
+				_:
+					path = "res://assets/models/deer.glb"
+	if not ResourceLoader.exists(path):
+		if idx == 2:
+			# сколпт ещё не собран — откат на дефолт
+			_model_set_index = 0
+			match animal_type:
+				"boar":
+					path = "res://assets/models/boar.glb"
+				"wolf":
+					path = "res://assets/models/wolf.glb"
+				"bear":
+					path = "res://assets/models/bear.glb"
+				_:
+					path = "res://assets/models/deer.glb"
+		else:
+			return
+	if not ResourceLoader.exists(path):
+		return
+	var packed := load(path) as PackedScene
+	if packed == null:
+		return
+	var inst: Node = packed.instantiate()
+	inst.name = "Skin"
+	if old != null:
+		model_root.remove_child(old)
+		old.free()
+	model_root.add_child(inst)
+	_set_cull_margin(inst, 50.0)
+	skeleton = _find_skeleton(inst)
+	anim = _find_anim(inst)
+	if anim != null:
+		clip_walk = _first_clip(["Walk", "Trot"])
+		clip_run = _first_clip(["Run", "Gallop", "Sprint", "Charge"])
+		clip_graze = _first_clip(["Graze"])
+		clip_attack = _first_clip(["Bite", "Swipe"])
+		for cname in [IdleName(), clip_walk, clip_run, clip_graze, clip_attack]:
+			if cname != "" and anim.has_animation(cname):
+				anim.get_animation(cname).loop_mode = Animation.LOOP_LINEAR
+		if anim.has_animation("Death"):
+			anim.get_animation("Death").loop_mode = Animation.LOOP_NONE
+		anim.play(IdleName())
+		anim_clip = IdleName()
+	if _biomech != null and _biomech.has_method("setup"):
+		_biomech.call("setup", self, skeleton, model_root)
+	_update_hitboxes()
+
+
+func IdleName() -> String:
+	return "Idle"
 
 
 func _set_cull_margin(n: Node, margin: float) -> void:
@@ -509,7 +586,8 @@ func _trot_speed() -> float:
 
 
 func _attack_range() -> float:
-	return 2.1 if animal_type == "wolf" else 2.8
+	# п.33: честный урон — дистанция удара ≤ 2.6 м
+	return 2.2 if animal_type == "wolf" else 2.6
 
 
 # ================================================================= хищники
@@ -857,6 +935,30 @@ func _update_animation(delta: float) -> void:
 		anim.speed_scale = 1.0
 
 
+var _breath_acc := 0.0
+
+
+func _breath_tick(delta: float) -> void:
+	"""Пар изо рта при t<10°C утром/вечером (п.7)."""
+	if state == State.DEAD or world == null:
+		return
+	if main_ref == null or main_ref.get("weather") == null:
+		return
+	var w: Node = main_ref.weather
+	if not w.has_method("is_breath_visible"):
+		return
+	if not w.is_breath_visible():
+		return
+	_breath_acc -= delta
+	if _breath_acc > 0.0:
+		return
+	_breath_acc = 0.55
+	if w.has_method("spawn_animal_breath"):
+		var head := global_position + Vector3(0.0, 1.2, 0.0)
+		var fwd := -global_transform.basis.z
+		w.spawn_animal_breath(head, fwd)
+
+
 func _update_bleeding_tracks(delta: float) -> void:
 	if state == State.DEAD:
 		return
@@ -1090,10 +1192,10 @@ func _die() -> void:
 func _process(delta: float) -> void:
 	_update_animation(delta)
 	_update_hitboxes()
+	_breath_tick(delta)
 	if state == State.DEAD:
+		# п.27: труп НИКОГДА не удаляется — оседает и остаётся в мире
 		corpse_timer += delta
 		if corpse_timer > 85.0:
 			model_root.position.y -= delta * 0.08
-			if corpse_timer > 100.0:
-				queue_free()
 		return

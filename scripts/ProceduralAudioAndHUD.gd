@@ -54,11 +54,14 @@ var pcm_snort: PackedVector2Array
 var pcm_grunt: PackedVector2Array
 var pcm_call: PackedVector2Array
 var pcm_thump: PackedVector2Array
+var pcm_wing: PackedVector2Array
 
 
 class HuntingHUD:
 	extends Control
 	var g = null
+	var _banner_text := ""
+	var _banner_t := 0.0
 
 	func _ready() -> void:
 		mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -88,6 +91,18 @@ class HuntingHUD:
 			draw_rect(Rect2(W - band, 0.0, band, H), Color(0.72, 0.02, 0.02, da * 0.9))
 			draw_rect(Rect2(band, band, W - band * 2.0, H - band * 2.0),
 				Color(0.9, 0.08, 0.06, da * 0.55), false, 3.0)
+
+		# ---------- плашка-баннер (п.18) ----------
+		if _banner_t > 0.0:
+			var ba := clampf(_banner_t / 0.5, 0.0, 1.0)
+			var bw := minf(760.0, W * 0.8)
+			var bx := cx - bw * 0.5
+			var by := H * 0.22
+			draw_rect(Rect2(bx, by, bw, 52.0), Color(0.03, 0.04, 0.03, 0.82 * ba))
+			draw_rect(Rect2(bx, by, bw, 52.0), Color(0.75, 0.65, 0.35, 0.65 * ba), false, 2.0)
+			draw_string(font, Vector2(bx + 16.0, by + 34.0), _banner_text,
+					HORIZONTAL_ALIGNMENT_CENTER, bw - 32.0, 22,
+					Color(0.95, 0.9, 0.7, ba))
 
 		# ---------- компас ----------
 		var fwd: Vector3 = -cam.global_transform.basis.z
@@ -353,6 +368,7 @@ func _synth_all() -> void:
 	pcm_grunt = _synth_grunt()
 	pcm_call = _synth_call()
 	pcm_thump = _synth_thump()
+	pcm_wing = _synth_wing()
 	for i in 5:
 		pcm_steps.append(_synth_step(i))
 
@@ -644,6 +660,23 @@ func _build_wind_player() -> void:
 	wind_playback = wind_player.get_stream_playback() as AudioStreamGeneratorPlayback
 
 
+func _synth_wing() -> PackedVector2Array:
+	"""Взмах крыльев: шумовой всплеск с быстрым спадом (п.36)."""
+	var sr := mix_rate
+	var n := int(sr * 0.22)
+	var out := PackedVector2Array()
+	out.resize(n)
+	var lp := 0.0
+	for i in n:
+		var t := float(i) / sr
+		var env := exp(-t * 18.0) * (1.0 - exp(-t * 400.0))
+		var w := randf_range(-1.0, 1.0)
+		lp = lp * 0.72 + w * 0.28
+		var v := lp * env * 0.75
+		out[i] = Vector2(v, v * 0.92)
+	return out
+
+
 func _wind_sample(ws: float) -> Vector2:
 	var wl := randf_range(-1.0, 1.0)
 	var wr := randf_range(-1.0, 1.0)
@@ -727,6 +760,13 @@ func _pump_one_shots() -> void:
 
 
 # ================================================================= события
+func show_banner(text: String) -> void:
+	"""Плашка-уведомление в центре экрана (F2/наборы, п.18)."""
+	if hud != null:
+		hud._banner_text = text
+		hud._banner_t = 3.0
+
+
 func on_gunshot(loudness: float) -> void:
 	var vol := -1.5 + randf_range(-1.5, 1.5) - (1.0 - clampf(loudness, 0.0, 1.0)) * 8.0
 	_play_pcm(pcm_gunshot, vol)
@@ -764,6 +804,8 @@ func on_animal_sound(kind: String) -> void:
 			_play_pcm(pcm_grunt, -7.0)
 		"player_hit":
 			_play_pcm(pcm_thump, -3.0)
+		"bird_wing":
+			_play_pcm(pcm_wing, -9.0)
 
 
 func on_binocular_toggled() -> void:
@@ -802,6 +844,11 @@ func show_trophy(trophy: Dictionary, count: int) -> void:
 	_play_pcm(pcm_chime, -9.0)
 
 
+func notify(text: String) -> void:
+	"""Короткая плашка статуса (погода и пр., п.5)."""
+	show_banner(text)
+
+
 func flash_hitmarker() -> void:
 	hitmarker_t = 0.35
 
@@ -832,6 +879,8 @@ func _process(delta: float) -> void:
 	_push_wind()
 	_pump_one_shots()
 	_update_heartbeat(delta)
+	if hud != null:
+		hud._banner_t = maxf(0.0, hud._banner_t - delta)
 	_update_sensors(delta)
 
 

@@ -35,6 +35,12 @@ var overlay_mat: ShaderMaterial
 var casing_mesh: Mesh
 var laser_beam: MeshInstance3D = null
 var laser_dot: MeshInstance3D = null
+var arm_left: Node3D = null
+var arm_right: Node3D = null
+var rangefinder_label: Label = null
+var wind_label: Label = null
+var zoom_label: Label = null
+var _range_t := 0.0
 
 var fire_held := false
 var aim_held := false
@@ -75,10 +81,19 @@ func _ready() -> void:
 	camera = get_parent() as Camera3D
 	if camera != null:
 		camera.fov = BASE_FOV
+		# киношная глубина резкости (п.22): боке при прицеливании/бинокле/осмотре
+		var attrs := CameraAttributesPractical.new()
+		attrs.dof_blur_far_enabled = true
+		attrs.dof_blur_far_distance = 24.0
+		attrs.dof_blur_far_transition = 14.0
+		attrs.dof_blur_amount = 0.06
+		camera.attributes = attrs
 	_build_viewmodel()
 	_build_muzzle_fx()
 	_build_scope_overlay()
 	_build_laser()
+	_build_arms()
+	_build_scope_labels()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -153,6 +168,11 @@ func _update_aim(delta: float) -> void:
 		body_mesh.visible = not vm_off
 	if bolt_mesh != null:
 		bolt_mesh.visible = not vm_off
+	if arm_left != null:
+		arm_left.visible = not vm_off
+	if arm_right != null:
+		arm_right.visible = not vm_off
+	_update_scope_hud(delta)
 
 
 func _update_sway(delta: float) -> void:
@@ -204,6 +224,57 @@ func _update_sway(delta: float) -> void:
 		lerp_angle(rotation.y, rot.y, 1.0 - exp(-20.0 * delta)),
 		lerp_angle(rotation.z, rot.z, 1.0 - exp(-18.0 * delta))
 	)
+
+
+func _update_scope_hud(delta: float) -> void:
+	"""Кратность зума, лазерный дальномер и стрелка ветра (п.35) + боке DoF (п.22)."""
+	var want := aiming and aim_blend > 0.4 and zoom_label != null
+	if zoom_label != null:
+		zoom_label.visible = want
+	if rangefinder_label != null:
+		rangefinder_label.visible = want
+	if wind_label != null:
+		wind_label.visible = want
+	if camera != null and camera.attributes is CameraAttributesPractical:
+		var attrs := camera.attributes as CameraAttributesPractical
+		var target_amount := 0.35 if want else 0.06
+		if controller != null and bool(controller.get("binocular")):
+			target_amount = 0.4
+		attrs.dof_blur_amount = lerpf(attrs.dof_blur_amount, target_amount, 1.0 - exp(-6.0 * delta))
+		attrs.dof_blur_far_enabled = true
+		attrs.dof_blur_far_distance = lerpf(attrs.dof_blur_far_distance,
+				6.0 if want else 24.0, 1.0 - exp(-6.0 * delta))
+	if not want:
+		return
+	_range_t -= delta
+	if _range_t > 0.0:
+		return
+	_range_t = 0.12
+	zoom_label.text = "%dx" % int(ZOOM_STEPS[zoom_index])
+	# лазерный дальномер: рейкаст от центра экрана
+	if camera != null:
+		var fwd := -camera.global_transform.basis.z
+		var origin := camera.global_position
+		var q := PhysicsRayQueryParameters3D.create(origin, origin + fwd * 400.0, 1 | 4 | 8)
+		var hit: Dictionary = camera.get_world_3d().direct_space_state.intersect_ray(q)
+		if hit.is_empty():
+			rangefinder_label.text = "∞ м"
+		else:
+			var dist: float = origin.distance_to(hit.position)
+			rangefinder_label.text = "%d м" % int(dist)
+		# стрелка ветра: проекция ветра на камеру
+		if world != null and world.has_method("get_wind"):
+			var w: Vector3 = world.get_wind()
+			var wflat := Vector3(w.x, 0.0, w.z)
+			var right := camera.global_transform.basis.x
+			right.y = 0.0
+			right = right.normalized()
+			var lateral := wflat.dot(right)
+			var ws: float = world.get_wind_speed()
+			var arrow := "→" if lateral > 0.6 else ("←" if lateral < -0.6 else "↑")
+			if absf(lateral) <= 0.6:
+				arrow = "↑ по ветру"
+			wind_label.text = "%s %.1f м/с" % [arrow, ws]
 
 
 func _update_flash(delta: float) -> void:
@@ -332,6 +403,46 @@ func _build_viewmodel() -> void:
 	bolt_mesh = bolt_node
 	bolt_mesh.name = "Bolt"
 	bolt_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	_premium_materials(body_mesh)
+	_premium_materials(bolt_mesh)
+
+
+func _premium_materials(root: Node) -> void:
+	"""Вороненая сталь Metallic0.85/Roughness0.22, лакированный орех, сине-зелёная линза."""
+	for n in _all_nodes(root):
+		var mi := n as MeshInstance3D
+		if mi == null:
+			continue
+		for si in mi.get_surface_override_material_count():
+			var m := mi.get_surface_override_material(si)
+			if m == null and mi.mesh != null and si < mi.mesh.get_surface_count():
+				m = mi.mesh.surface_get_material(si)
+			if m is StandardMaterial3D:
+				var sm := m as StandardMaterial3D
+				var nlow := String(mi.name).to_lower() + String(sm.resource_name).to_lower()
+				if "steel" in nlow or "metal" in nlow or "barrel" in nlow or "receiver" in nlow:
+					sm.metallic = 0.85
+					sm.roughness = 0.22
+					sm.metallic_specular = 0.9
+				elif "wood" in nlow or "stock" in nlow or "walnut" in nlow:
+					sm.metallic = 0.0
+					sm.roughness = 0.3
+					sm.clearcoat_enabled = true
+					sm.clearcoat = 0.55
+					sm.clearcoat_roughness = 0.15
+				elif "lens" in nlow:
+					sm.metallic = 0.4
+					sm.roughness = 0.05
+					sm.albedo_color = Color(0.06, 0.22, 0.24)
+					sm.clearcoat_enabled = true
+					sm.clearcoat = 1.0
+
+
+func _all_nodes(root: Node) -> Array:
+	var out: Array = [root]
+	for c in root.get_children():
+		out.append_array(_all_nodes(c))
+	return out
 
 
 func _find_named_mesh(root: Node, want: String) -> MeshInstance3D:
@@ -342,6 +453,160 @@ func _find_named_mesh(root: Node, want: String) -> MeshInstance3D:
 		if f != null:
 			return f
 	return null
+
+
+func _build_arms() -> void:
+	"""3D-руки в кожаных перчатках без пальцев и камуфляжных рукавах (п.19)."""
+	var glove := StandardMaterial3D.new()
+	glove.albedo_color = Color(0.28, 0.2, 0.14)
+	glove.roughness = 0.78
+	var sleeve := StandardMaterial3D.new()
+	sleeve.albedo_color = Color(0.24, 0.28, 0.18)
+	sleeve.roughness = 0.92
+	arm_left = _make_arm(sleeve, glove, true)
+	arm_right = _make_arm(sleeve, glove, false)
+	var host: Node3D = body_mesh if body_mesh != null else self
+	host.add_child(arm_left)
+	host.add_child(arm_right)
+
+
+func _make_arm(sleeve_mat: Material, glove_mat: Material, left: bool) -> Node3D:
+	var root := Node3D.new()
+	root.name = "ArmLeft" if left else "ArmRight"
+	var sign := -1.0 if left else 1.0
+	# камуфляжный рукав: сегментированный конус от нижнего края к хвату
+	var st := SurfaceTool.new()
+	st.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var shoulder := Vector3(sign * 0.16, -0.24, 0.14)
+	var elbow := Vector3(sign * 0.12, -0.15, -0.01)
+	var wrist := Vector3(sign * 0.05, -0.05, -0.30 if left else -0.16)
+	var rings := [
+		[shoulder, 0.08],
+		[elbow, 0.062],
+		[wrist, 0.046],
+	]
+	var prev_ring: Array = []
+	for ri in rings.size():
+		var center: Vector3 = rings[ri][0]
+		var rad: float = rings[ri][1]
+		var ring_pts: Array = []
+		for k in 8:
+			var ang := TAU * float(k) / 8.0
+			ring_pts.append(center + Vector3(cos(ang) * rad, sin(ang) * rad * 0.85, 0.0))
+		if not prev_ring.is_empty():
+			for k in 8:
+				var k2 := (k + 1) % 8
+				_add_arm_quad(st, [prev_ring[k], prev_ring[k2], ring_pts[k2], ring_pts[k]])
+		prev_ring = ring_pts
+	st.generate_normals()
+	var sleeve_mi := MeshInstance3D.new()
+	sleeve_mi.mesh = st.commit()
+	sleeve_mi.material_override = sleeve_mat
+	sleeve_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(sleeve_mi)
+	# перчатка без пальцев: кулак-оболочка из колец
+	var gs := SurfaceTool.new()
+	gs.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var gc := wrist + Vector3(sign * -0.01, 0.005, -0.045)
+	var gr := 0.054
+	var rings2: Array = []
+	for level in range(-1, 2):
+		var y := float(level) * 0.036
+		var rr := gr * (1.0 - absf(float(level)) * 0.2)
+		var lp: Array = []
+		for k in 8:
+			var ang := TAU * (float(k) / 8.0 + 0.12)
+			lp.append(gc + Vector3(cos(ang) * rr, sin(ang) * rr, y))
+		if not rings2.is_empty():
+			for k in 8:
+				var k2 := (k + 1) % 8
+				_add_arm_quad(gs, [rings2[k], rings2[k2], lp[k2], lp[k]])
+		rings2 = lp
+	gs.generate_normals()
+	var glove_mi := MeshInstance3D.new()
+	glove_mi.mesh = gs.commit()
+	glove_mi.material_override = glove_mat
+	glove_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(glove_mi)
+	# большой палец
+	var ts := SurfaceTool.new()
+	ts.begin(Mesh.PRIMITIVE_TRIANGLES)
+	var thumb_base := gc + Vector3(sign * 0.04, 0.02, -0.01)
+	var thumb_tip := thumb_base + Vector3(sign * 0.03, 0.015, -0.035)
+	var tr := 0.018
+	var tprev: Array = []
+	for ti in [thumb_base, thumb_tip]:
+		var tp: Array = []
+		for k in 6:
+			var ang := TAU * float(k) / 6.0
+			tp.append(ti + Vector3(cos(ang) * tr, sin(ang) * tr, 0.0))
+		if not tprev.is_empty():
+			for k in 6:
+				var k2 := (k + 1) % 6
+				_add_arm_quad(ts, [tprev[k], tprev[k2], tp[k2], tp[k]])
+		tprev = tp
+	ts.generate_normals()
+	var thumb_mi := MeshInstance3D.new()
+	thumb_mi.mesh = ts.commit()
+	thumb_mi.material_override = glove_mat
+	thumb_mi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	root.add_child(thumb_mi)
+	if left:
+		root.position = Vector3(0.05, -0.02, 0.0)
+		root.rotation = Vector3(0.18, -0.4, 0.22)
+	else:
+		root.position = Vector3(-0.04, -0.01, 0.12)
+		root.rotation = Vector3(0.12, 0.45, -0.28)
+	return root
+
+
+func _add_arm_quad(st: SurfaceTool, pts: Array) -> void:
+	st.set_uv(Vector2(0, 0))
+	st.add_vertex(pts[0])
+	st.set_uv(Vector2(1, 0))
+	st.add_vertex(pts[1])
+	st.set_uv(Vector2(1, 1))
+	st.add_vertex(pts[2])
+	st.set_uv(Vector2(0, 0))
+	st.add_vertex(pts[0])
+	st.set_uv(Vector2(1, 1))
+	st.add_vertex(pts[2])
+	st.set_uv(Vector2(0, 1))
+	st.add_vertex(pts[3])
+
+
+func _build_scope_labels() -> void:
+	"""Кратность, лазерный дальномер (метры) и стрелка ветра в оптике (п.35)."""
+	if camera == null:
+		return
+	var style := StyleBoxFlat.new()
+	style.bg_color = Color(0.0, 0.0, 0.0, 0.55)
+	style.set_corner_radius_all(6)
+	style.set_content_margin_all(6.0)
+	zoom_label = Label.new()
+	zoom_label.text = "4x"
+	zoom_label.add_theme_font_size_override("font_size", 18)
+	zoom_label.add_theme_color_override("font_color", Color(0.9, 0.95, 0.9))
+	zoom_label.add_theme_stylebox_override("normal", style)
+	zoom_label.position = Vector2(14, 14)
+	zoom_label.visible = false
+	camera.add_child(zoom_label)
+	rangefinder_label = Label.new()
+	rangefinder_label.text = "--- м"
+	rangefinder_label.add_theme_font_size_override("font_size", 16)
+	rangefinder_label.add_theme_color_override("font_color", Color(0.85, 1.0, 0.85))
+	rangefinder_label.add_theme_stylebox_override("normal", style)
+	rangefinder_label.position = Vector2(14, 46)
+	rangefinder_label.visible = false
+	camera.add_child(rangefinder_label)
+	wind_label = Label.new()
+	wind_label.text = "ветер →"
+	wind_label.add_theme_font_size_override("font_size", 15)
+	wind_label.add_theme_color_override("font_color", Color(0.8, 0.9, 1.0))
+	wind_label.add_theme_stylebox_override("normal", style)
+	wind_label.position = Vector2(14, 76)
+	wind_label.visible = false
+	camera.add_child(wind_label)
 
 
 func _build_muzzle_fx() -> void:

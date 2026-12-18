@@ -77,6 +77,21 @@ static func _base_height(x: float, z: float) -> float:
 	var r := 1.0 - absf(_ridge.get_noise_2d(x * 0.8 + 40.0, z * 0.8 - 90.0))
 	h += (r * r) * 16.0 - 6.0
 	h += _detail.get_noise_2d(x, z) * 1.6
+	# скалистые утёсы: жёсткий порог гребня — обрывы с плоскими вершинами
+	var crag := _ridge.get_noise_2d(x * 1.6 - 220.0, z * 1.6 + 140.0)
+	if crag > 0.42:
+		var plateau := smoothstep(0.42, 0.72, crag)
+		h += plateau * 26.0
+	# глубокие лесные овраги: узкие борозды вдоль второго хребта
+	var gully := absf(_detail.get_noise_2d(x * 0.55 + 610.0, z * 0.55 - 330.0))
+	if gully < 0.075:
+		var cut := 1.0 - smoothstep(0.0, 0.075, gully)
+		h -= cut * 9.5
+	# каменистое русло горной реки: галечные террасы у магистрального русла уже
+	# вырезаны в height_at; здесь добавляем боковые сечения-уступы
+	var terrace := _hills.get_noise_2d(x * 0.9 + 90.0, z * 0.9 + 510.0)
+	if terrace > 0.55:
+		h += (terrace - 0.55) * 14.0
 	return h
 
 
@@ -133,6 +148,12 @@ var sun: DirectionalLight3D
 var env_node: WorldEnvironment
 var env: Environment
 var sky_mat: ProceduralSkyMaterial
+var _sky_mat: ShaderMaterial = null
+var wetness := 0.0
+var weather_state := 0
+var weather_names: PackedStringArray = PackedStringArray([
+	"Ясно", "Облачно", "Ливень", "Туманное утро",
+])
 var water_mat: ShaderMaterial
 var terrain_mat: ShaderMaterial
 var terrain_mi: MeshInstance3D
@@ -251,67 +272,158 @@ func _build_environment() -> void:
 	env = Environment.new()
 	env.background_mode = Environment.BG_SKY
 	var sky := Sky.new()
-	sky_mat = ProceduralSkyMaterial.new()
-	sky_mat.sky_top_color = Color(0.16, 0.32, 0.6)
-	sky_mat.sky_horizon_color = Color(0.55, 0.68, 0.8)
-	sky_mat.ground_bottom_color = Color(0.1, 0.12, 0.09)
-	sky_mat.ground_horizon_color = Color(0.42, 0.48, 0.44)
-	sky.sky_material = sky_mat
+	_sky_mat = ShaderMaterial.new()
+	var sky_sh := Shader.new()
+	sky_sh.code = """
+shader_type sky;
+
+uniform vec3 day_top : source_color = vec3(0.14, 0.31, 0.62);
+uniform vec3 day_horizon : source_color = vec3(0.62, 0.74, 0.86);
+uniform vec3 dawn_top : source_color = vec3(0.10, 0.16, 0.38);
+uniform vec3 dawn_horizon : source_color = vec3(0.98, 0.58, 0.34);
+uniform vec3 dusk_top : source_color = vec3(0.09, 0.10, 0.28);
+uniform vec3 dusk_horizon : source_color = vec3(0.92, 0.36, 0.22);
+uniform vec3 night_top : source_color = vec3(0.012, 0.018, 0.05);
+uniform vec3 night_horizon : source_color = vec3(0.05, 0.07, 0.13);
+uniform float sun_height : hint_range(-1.0, 1.0) = 0.55;
+uniform float sun_amount : hint_range(0.0, 1.0) = 1.0;
+uniform vec3 sun_dir = vec3(0.4, 0.55, -0.5);
+uniform float cloud_cover : hint_range(0.0, 1.0) = 0.45;
+uniform float cloud_speed : hint_range(0.0, 2.0) = 0.35;
+uniform float time_offset = 0.0;
+
+float hash21(vec2 p) {
+	p = fract(p * vec2(123.34, 456.21));
+	p += dot(p, p + 45.32);
+	return fract(p.x * p.y);
+}
+
+float vnoise(vec2 p) {
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	f = f * f * (3.0 - 2.0 * f);
+	float a = hash21(i);
+	float b = hash21(i + vec2(1.0, 0.0));
+	float c = hash21(i + vec2(0.0, 1.0));
+	float d = hash21(i + vec2(1.0, 1.0));
+	return mix(mix(a, b, f.x), mix(c, d, f.x), f.y);
+}
+
+float fbm(vec2 p) {
+	float v = 0.0;
+	float a = 0.5;
+	for (int i = 0; i < 5; i++) {
+		v += a * vnoise(p);
+		p = p * 2.03 + vec2(17.1, 9.7);
+		a *= 0.5;
+	}
+	return v;
+}
+
+void sky() {
+	vec3 dir = normalize(EYEDIR);
+	float h = clamp(dir.y, -1.0, 1.0);
+	float day_f = smoothstep(-0.12, 0.25, sun_height);
+	float dawn_f = (1.0 - abs(sun_height - 0.06) * 5.0);
+	dawn_f = clamp(dawn_f, 0.0, 1.0) * step(-0.2, sun_height);
+	float dusk_f = dawn_f;
+
+	vec3 top = mix(night_top, day_top, day_f);
+	vec3 hor = mix(night_horizon, day_horizon, day_f);
+	top = mix(top, dawn_top, dawn_f * 0.85);
+	hor = mix(hor, dawn_horizon, dawn_f * 0.92);
+	top = mix(top, dusk_top, dusk_f * 0.45);
+	hor = mix(hor, dusk_horizon, dusk_f * 0.55);
+
+	float grad = pow(1.0 - clamp(h, 0.0, 1.0), 1.4);
+	vec3 col = mix(top, hor, grad);
+
+	// солнечный диск и ореол
+	float sd = max(dot(dir, normalize(sun_dir)), 0.0);
+	float disc = smoothstep(0.9992, 0.9997, sd);
+	float halo = pow(sd, 180.0) * 0.55 + pow(sd, 12.0) * 0.14;
+	vec3 sun_col = mix(vec3(1.0, 0.72, 0.42), vec3(1.0, 0.96, 0.88), clamp(sun_height * 2.0, 0.0, 1.0));
+	col += sun_col * (disc * 3.2 + halo) * sun_amount * step(-0.08, sun_height);
+
+	// многослойные облака: медленно плывущие перистые + кучевые
+	if (dir.y > 0.015) {
+		vec2 cuv = dir.xz / max(dir.y, 0.03);
+		float t = TIME * cloud_speed + time_offset;
+		// перистые — высоко, быстро-медленный сдвиг
+		float cir = fbm(cuv * 0.55 + vec2(t * 0.14, t * 0.05));
+		cir = smoothstep(0.58, 0.78, cir) * 0.55;
+		// кучевые — ниже, крупнее и плотнее
+		float cum = fbm(cuv * 1.15 + vec2(t * 0.3, t * 0.11));
+		float dens = smoothstep(1.0 - cloud_cover * 0.85, 1.0 - cloud_cover * 0.25, cum);
+		// затенение снизу и подсветка солнцем
+		float lit = 0.55 + 0.45 * max(dot(normalize(vec3(cum, 0.35, cir)), normalize(sun_dir)), 0.0);
+		vec3 cloud_col = mix(vec3(0.52, 0.55, 0.60), vec3(1.0, 0.99, 0.96), lit);
+		float warm = clamp(1.0 - abs(sun_height) * 3.0, 0.0, 1.0);
+		cloud_col = mix(cloud_col, vec3(1.0, 0.66, 0.46), warm * 0.45);
+		float night_c = smoothstep(0.2, -0.1, sun_height);
+		cloud_col = mix(cloud_col, vec3(0.05, 0.06, 0.10), night_c * 0.9);
+		float alpha = clamp(cir * 0.7 + dens * 0.92, 0.0, 1.0) * smoothstep(0.015, 0.12, dir.y);
+		col = mix(col, cloud_col, alpha);
+	}
+
+	// звёзды ночью
+	if (sun_height < -0.05 && dir.y > 0.0) {
+		vec2 sp = dir.xz * 180.0 / max(dir.y, 0.05);
+		float st = hash21(floor(sp));
+		float star = step(0.9975, st) * smoothstep(-0.05, -0.25, sun_height);
+		col += vec3(0.9, 0.93, 1.0) * star * 0.85;
+	}
+
+	COLOR = col;
+}
+"""
+	_sky_mat.shader = sky_sh
+	sky.sky_material = _sky_mat
 	env.sky = sky
 	env.ambient_light_source = Environment.AMBIENT_SOURCE_SKY
 	env.reflected_light_source = Environment.REFLECTION_SOURCE_SKY
 
+	# SSAO среднего качества — контактные тени у оснований без убийцы FPS
 	env.ssao_enabled = true
-	env.ssao_radius = 1.1
-	env.ssao_intensity = 1.8
-	env.ssao_power = 1.5
+	env.ssao_radius = 0.85
+	env.ssao_intensity = 1.45
+	env.ssao_power = 1.6
 	env.ssao_detail = 0.5
-	env.ssao_horizon = 0.06
+	env.ssao_horizon = 0.08
 
+	# лёгкий низинный туман (воздушная перспектива), без SDFGI/SSIL/объёмного тумана
 	env.fog_enabled = true
-	env.fog_light_color = Color(0.62, 0.7, 0.78)
-	env.fog_light_energy = 1.0
-	env.fog_density = 0.006
-	env.fog_sky_affect = 0.35
+	env.fog_light_color = Color(0.60, 0.68, 0.76)
+	env.fog_light_energy = 1.05
+	env.fog_density = 0.0042
+	env.fog_sky_affect = 0.32
+	env.fog_height_density = 0.018
+	env.fog_aerial_perspective = 0.35
+	env.fog_sky_affect = 0.3
 
-	# полноценный Forward+ GI: SDFGI с окузией и отражения SSR
-	env.sdfgi_enabled = true
-	env.sdfgi_use_occlusion = true
-	env.sdfgi_bounce_feedback = 0.6
-	env.sdfgi_cascades = 4
-	env.sdfgi_min_cell_size = 0.25
-	env.sdfgi_max_distance = 220.0
+	# пожиратели GPU выключены (п.23): SDFGI и SSIL
+	env.sdfgi_enabled = false
+	env.ssil_enabled = false
+	env.ssr_enabled = false
+	env.volumetric_fog_enabled = false
 
-	env.ssr_enabled = true
-	env.ssr_max_steps = 32
-	env.ssr_fade_in = 0.15
-	env.ssr_fade_out = 2.5
-	env.ssr_depth_tolerance = 0.5
-
-	# объёмный туман в лучах солнца сквозь кроны
-	env.volumetric_fog_enabled = true
-	env.volumetric_fog_density = 0.014
-	env.volumetric_fog_length = 170.0
-	env.volumetric_fog_gi_inject = 0.85
-	env.volumetric_fog_anisotropy = 0.85
-	env.volumetric_fog_ambient_inject = 0.12
-	env.volumetric_fog_sky_affect = 0.4
-
+	# киношный ACES: глубокие тены, тёплый свет, чистые природные оттенки
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
-	env.tonemap_exposure = 1.0
-	env.tonemap_white = 1.0
+	env.tonemap_exposure = 1.08
+	env.tonemap_white = 1.15
 
 	env.glow_enabled = true
-	env.glow_intensity = 0.55
-	env.glow_strength = 0.9
-	env.glow_bloom = 0.05
-	env.glow_hdr_threshold = 1.05
+	env.glow_intensity = 0.42
+	env.glow_strength = 0.85
+	env.glow_bloom = 0.04
+	env.glow_hdr_threshold = 1.12
 	env.glow_hdr_scale = 2.0
 
 	env.adjustment_enabled = true
-	env.adjustment_brightness = 1.02
-	env.adjustment_contrast = 1.07
-	env.adjustment_saturation = 1.09
+	env.adjustment_brightness = 1.01
+	env.adjustment_contrast = 1.14
+	env.adjustment_saturation = 1.12
+	env.adjustment_color_correction = null
 
 	env_node.environment = env
 	add_child(env_node)
@@ -320,18 +432,20 @@ func _build_environment() -> void:
 func _build_light() -> void:
 	sun = DirectionalLight3D.new()
 	sun.name = "SunMoon"
-	sun.light_color = Color(1.0, 0.97, 0.9)
-	sun.light_energy = 1.4
+	sun.light_color = Color(1.0, 0.965, 0.90)
+	sun.light_energy = 1.45
 	sun.shadow_enabled = true
-	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
-	sun.directional_shadow_max_distance = 200.0
-	sun.directional_shadow_split_1 = 0.06
-	sun.directional_shadow_split_2 = 0.16
-	sun.directional_shadow_split_3 = 0.42
+	#2 каскада2048 — чёткие контактные тены камней/лап/винтовки без просадки FPS
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	sun.directional_shadow_max_distance = 170.0
+	sun.directional_shadow_split_1 = 0.09
+	sun.directional_shadow_split_2 = 0.28
 	sun.directional_shadow_blend_splits = true
-	sun.light_angular_distance = 0.8
-	sun.shadow_bias = 0.05
-	sun.shadow_normal_bias = 1.0
+	sun.light_angular_distance = 1.1
+	sun.shadow_blur = 1.6
+	sun.shadow_opacity = 0.85
+	sun.shadow_bias = 0.045
+	sun.shadow_normal_bias = 0.7
 	add_child(sun)
 	sun.rotation_degrees = Vector3(-38.0, 32.0, 0.0)
 
@@ -382,6 +496,7 @@ uniform sampler2D rock_alb : source_color, repeat_enable;
 uniform sampler2D rock_nrm : repeat_enable;
 uniform float tri_scale = 0.11;
 uniform float wetline = -1.2;
+uniform float wetness = 0.0;
 varying vec3 wpos;
 varying vec3 wnormal;
 
@@ -437,21 +552,29 @@ void fragment() {
 		tri_normal(rock_nrm, wpos, n, tri_scale * 0.8) * rock_m;
 	vec3 det = normalize(mix(n, dn, 0.65));
 
-	// лесные тропинки и мох по маске хвои/склона
+	// лесные тропинки, колеи и мох по маске хвои/склона (высотный бленд по шуму)
 	float lit_r = tri_albedo(litter_alb, wpos, n, tri_scale * 1.6).r;
+	float hb = tri_albedo(grass_alb, wpos, n, tri_scale * 2.4).g;
 	float path_m = smoothstep(0.60, 0.80, lit_r) * (1.0 - smoothstep(0.05, 0.15, slope)) * (1.0 - rock_m);
+	path_m *= smoothstep(0.28, 0.52, hb + lit_r * 0.3);
 	float moss_m = smoothstep(0.30, 0.46, lit_r) * smoothstep(0.10, 0.28, slope) * (1.0 - rock_m) * (1.0 - path_m);
+	// грунтовая дорога с колеями: два параллельных пропашных следа
+	float road_band = smoothstep(0.55, 0.75, lit_r) * (1.0 - smoothstep(0.04, 0.11, slope)) * (1.0 - rock_m);
+	float rut = sin(wpos.x * 1.9 + wpos.z * 0.35) * sin(wpos.z * 0.9);
+	float rut_m = road_band * smoothstep(0.15, 0.75, rut);
 	vec3 path_col = vec3(0.225, 0.175, 0.125) * (0.75 + 0.5 * lit_r);
+	path_col = mix(path_col, vec3(0.14, 0.10, 0.07), rut_m * 0.65);
 	vec3 moss_col = vec3(0.105, 0.16, 0.07);
 	alb = mix(alb, path_col, path_m * 0.85);
 	alb = mix(alb, moss_col, moss_m * 0.7);
 
+	// береговая линия + дождевое намокание (wetness из WeatherSystem)
 	float wet = 1.0 - smoothstep(0.0, 1.8, h - wetline);
-	float wetm = clamp(wet, 0.0, 1.0);
-	ALBEDO = alb * mix(1.0, 0.5, wetm);
-	ROUGHNESS = mix(0.94, 0.24, wetm);
+	float wetm = clamp(wet + wetness * 0.9, 0.0, 1.0);
+	ALBEDO = alb * mix(1.0, 0.52, wetm);
+	ROUGHNESS = mix(0.94, 0.12, wetm);
 	METALLIC = 0.0;
-	SPECULAR = mix(0.3, 0.85, wetm);
+	SPECULAR = mix(0.3, 1.0, wetm);
 	NORMAL = (INV_VIEW_MATRIX * vec4(det, 0.0)).xyz;
 }
 """
@@ -515,6 +638,8 @@ render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx, diffu
 uniform sampler2D ripple_nrm : repeat_enable;
 uniform sampler2D depth_tex : hint_depth_texture, filter_linear_mipmap;
 uniform float time = 0.0;
+uniform float rain_amount = 0.0;
+uniform float wetness = 0.0;
 uniform vec3 shallow_col : source_color = vec3(0.22, 0.4, 0.38);
 uniform vec3 deep_col : source_color = vec3(0.03, 0.11, 0.15);
 uniform vec3 sky_ref : source_color = vec3(0.45, 0.6, 0.75);
@@ -524,15 +649,21 @@ void vertex() {
 	wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	float w1 = sin(wpos.x * 0.11 + time * 1.1) * cos(wpos.z * 0.08 - time * 0.8);
 	float w2 = sin(wpos.x * 0.043 - time * 0.6) * sin(wpos.z * 0.05 + time * 0.5);
-	VERTEX.y += (w1 * 0.05 + w2 * 0.07);
+	// ветровые волны усиливаются дождём: мелкая рябь по всей глади
+	float w3 = sin(wpos.x * 1.7 + time * 6.0) * cos(wpos.z * 1.4 - time * 5.2) * rain_amount * 0.02;
+	VERTEX.y += (w1 * 0.05 + w2 * 0.07 + w3);
 }
 
 void fragment() {
 	vec2 uv1 = wpos.xz * 0.055 + vec2(time * 0.03, time * 0.021);
 	vec2 uv2 = wpos.xz * 0.101 - vec2(time * 0.023, time * 0.036);
+	// дождевая рябь: третий быстрый слой нормалей
+	vec2 uv3 = wpos.xz * 0.42 + vec2(time * 0.21, -time * 0.17);
 	vec3 n1 = texture(ripple_nrm, uv1).rgb * 2.0 - 1.0;
 	vec3 n2 = texture(ripple_nrm, uv2).rgb * 2.0 - 1.0;
-	vec3 wn = normalize(vec3(n1.x + n2.x, 1.7, n1.y + n2.y));
+	vec3 n3 = texture(ripple_nrm, uv3).rgb * 2.0 - 1.0;
+	float ra = rain_amount * 0.85;
+	vec3 wn = normalize(vec3(n1.x + n2.x + n3.x * ra, 1.7, n1.y + n2.y + n3.y * ra));
 	NORMAL = (INV_VIEW_MATRIX * vec4(wn, 0.0)).xyz;
 
 	float raw = texture(depth_tex, SCREEN_UV).r;
@@ -546,9 +677,15 @@ void fragment() {
 	ALBEDO = mix(shallow_col, deep_col, sh * sh);
 	float foam = 1.0 - smoothstep(0.0, 0.6, depth);
 	foam += (1.0 - smoothstep(0.6, 2.2, depth)) * 0.35;
+	// белая пена вокруг валунов/мелководья: высокочастотный кант глубины
+	float boulder = smoothstep(1.1, 0.35, depth) * step(0.15, depth);
+	foam += boulder * (0.35 + 0.35 * sin(TIME * 3.1 + wpos.x * 2.3 + wpos.z * 1.9));
+	// круги-всплески от ливня
+	float rings = rain_amount * (0.5 + 0.5 * sin(TIME * 9.0 + wpos.x * 3.7 + wpos.z * 2.9));
+	foam += rings * 0.45;
 	foam *= 0.5 + 0.5 * sin(TIME * 2.4 + wpos.x * 0.6 + wpos.z * 0.5);
 	foam = clamp(foam, 0.0, 1.0);
-	ALBEDO = mix(ALBEDO, vec3(0.82, 0.87, 0.86), foam * 0.7);
+	ALBEDO = mix(ALBEDO, vec3(0.86, 0.90, 0.89), foam * 0.78);
 
 	vec3 vdir = normalize(VIEW);
 	float fres = pow(1.0 - clamp(dot(vdir, normalize(NORMAL)), 0.0, 1.0), 3.0);
@@ -597,10 +734,12 @@ func _make_multimesh(mesh: Mesh, transforms: Array, colors: Array, use_colors: b
 			mm.set_instance_color(i, colors[i])
 	var mmi := MultiMeshInstance3D.new()
 	mmi.multimesh = mm
-	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+	# мелкие объекты (кусты/папоротники/камыши) не отбрасывают теней — пункт24
+	mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	if vis_range > 0.0:
 		mmi.visibility_range_end = vis_range
 		mmi.visibility_range_end_margin = 10.0
+		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 		mmi.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(mmi)
 
@@ -616,7 +755,8 @@ func _build_grass() -> ArrayMesh:
 		var h := r.randf_range(0.34, 0.72)
 		var w := r.randf_range(0.016, 0.034)
 		var lean := Vector3(r.randf_range(-0.2, 0.2), 0.0, r.randf_range(-0.2, 0.2))
-		var segs := 4
+		#1 сегмент =4 вершины /2 треугольника на травинку (п.24:3-5 вершин)
+		var segs := 1
 		var base := Vector3(cx, 0.0, cz)
 		var side := Vector3(cos(r.randf_range(0.0, TAU)), 0.0, sin(r.randf_range(0.0, TAU))) * w
 		var prev_a := base - side
@@ -844,8 +984,16 @@ func _build_vegetation() -> void:
 			birch_tf.append(xf)
 			_tree_grid_add(fx, fz, h, s, 1.5, 4.2)
 		_add_tree_collider(xf, s, sy)
-	_make_multimesh(pine_mesh, pine_tf, [], false)
-	_make_multimesh(birch_mesh, birch_tf, [], false)
+	_make_multimesh(pine_mesh, pine_tf, [], false, 240.0)
+	_make_multimesh(birch_mesh, birch_tf, [], false, 240.0)
+	# деревья обязаны отбрасывать тени (крупные силуэты крон)
+	for c in get_children():
+		if c is MultiMeshInstance3D:
+			var mmi_t := c as MultiMeshInstance3D
+			if mmi_t.multimesh != null and mmi_t.multimesh.mesh == pine_mesh:
+				mmi_t.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
+			if mmi_t.multimesh != null and mmi_t.multimesh.mesh == birch_mesh:
+				mmi_t.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
 
 	var bush_tf: Array = []
 	for cand in _collect_bush_candidates():
@@ -858,7 +1006,7 @@ func _build_vegetation() -> void:
 		var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
 		bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
 		bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
-	_make_multimesh(bush_mesh, bush_tf, [], false, 70.0)
+	_make_multimesh(bush_mesh, bush_tf, [], false, 90.0)
 
 	# папоротники: мелкий зелёный подлесок с тинтом через instance color
 	var fern_tf: Array = []
@@ -874,7 +1022,7 @@ func _build_vegetation() -> void:
 		fern_tf.append(Transform3D(fb, Vector3(fx3, fh - 0.03, fz3)))
 		fern_col.append(Color(_grass_rng.randf_range(0.45, 0.7),
 				_grass_rng.randf_range(0.75, 1.05), _grass_rng.randf_range(0.3, 0.55), 1.0))
-	_make_multimesh(bush_mesh, fern_tf, fern_col, true, 50.0)
+	_make_multimesh(bush_mesh, fern_tf, fern_col, true, 90.0)
 
 	var rock_tf: Array = []
 	var tries := 0
@@ -1052,8 +1200,8 @@ void fragment() {
 	grass_mm = MultiMeshInstance3D.new()
 	grass_mm.name = "GrassCarpet"
 	grass_mm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	grass_mm.visibility_range_end = 55.0
-	grass_mm.visibility_range_end_margin = 10.0
+	grass_mm.visibility_range_end = 40.0
+	grass_mm.visibility_range_end_margin = 8.0
 	grass_mm.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(grass_mm)
 	grass_ready = true
@@ -1596,12 +1744,18 @@ func _update_time(delta: float) -> void:
 		sun.light_energy = 0.22
 		sun.light_specular = 0.15
 
-	sky_mat.sky_top_color = Color(0.02, 0.03, 0.07).lerp(Color(0.15, 0.32, 0.62), day_f)
-	var horizon := Color(0.05, 0.07, 0.1).lerp(Color(0.55, 0.68, 0.8), day_f)
-	horizon = horizon.lerp(Color(1.0, 0.5, 0.26), warmth * 0.6)
-	sky_mat.sky_horizon_color = horizon
-	sky_mat.ground_bottom_color = Color(0.04, 0.05, 0.04).lerp(Color(0.11, 0.13, 0.1), day_f)
-	sky_mat.ground_horizon_color = Color(0.05, 0.06, 0.06).lerp(Color(0.4, 0.46, 0.42), day_f)
+	# живое небо: шейдер многослойных облаков получает высоту/направление солнца
+	if _sky_mat != null:
+		_sky_mat.set_shader_parameter("sun_height", s)
+		_sky_mat.set_shader_parameter("sun_amount", 1.0 if s > -0.08 else 0.15)
+		var sdir: Vector3 = sun_dir if s > -0.08 else -sun_dir
+		_sky_mat.set_shader_parameter("sun_dir", sdir)
+		_sky_mat.set_shader_parameter("time_offset", day_time * 600.0)
+		var cover := 0.35 + weather_state * 0.16 + (1.0 - day_f) * 0.08
+		if weather_state == 3:
+			cover = 0.75
+		_sky_mat.set_shader_parameter("cloud_cover", clampf(cover, 0.15, 0.92))
+		_sky_mat.set_shader_parameter("cloud_speed", 0.25 + wind_speed * 0.06)
 
 	env.fog_density = 0.005 + warmth * 0.004 + (1.0 - day_f) * 0.002
 	env.fog_light_color = Color(0.5, 0.56, 0.64).lerp(Color(0.7, 0.74, 0.78), day_f)
