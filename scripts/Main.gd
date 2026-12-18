@@ -32,6 +32,7 @@ func _ready() -> void:
 
 	controller = ControllerScript.new()
 	controller.name = "Hunter"
+	controller.position = Vector3(0.0, WorldScript.height_at(0.0, 0.0) + 2.0, 0.0)
 	add_child(controller)
 
 	weapon = WeaponScript.new()

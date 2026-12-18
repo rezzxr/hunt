@@ -14,6 +14,11 @@ const DAY_LENGTH := 600.0
 
 const L_WORLD := 1
 
+const PineScene := preload("res://assets/models/pine_tree.glb")
+const BirchScene := preload("res://assets/models/birch_tree.glb")
+const BushScene := preload("res://assets/models/bush.glb")
+const RockScene := preload("res://assets/models/rock.glb")
+
 # ---------------------------------------------------------------- статик-поле высот
 static var _hills: FastNoiseLite = null
 static var _ridge: FastNoiseLite = null
@@ -133,6 +138,12 @@ var terrain_mi: MeshInstance3D
 
 var bush_points: Array = []
 var tree_grid: Dictionary = {}
+var grass_mm: MultiMeshInstance3D = null
+var grass_mat: ShaderMaterial = null
+var grass_mesh: ArrayMesh = null
+var grass_center := Vector3.ZERO
+var grass_ready := false
+var _grass_rng := RandomNumberGenerator.new()
 var tracks: Array = []
 var pollen: GPUParticles3D
 var follow_target: Node3D = null
@@ -183,6 +194,26 @@ func is_in_bush(pos: Vector3) -> float:
 			if f > best:
 				best = f
 	return best
+
+
+static func is_in_grass(pos: Vector3) -> bool:
+	_ensure_noise()
+	if absf(pos.x) > WORLD_SIZE * 0.5 - 6.0 or absf(pos.z) > WORLD_SIZE * 0.5 - 6.0:
+		return false
+	var h := height_at(pos.x, pos.z)
+	if h < WATER_LEVEL + 0.45 or h > 28.0:
+		return false
+	if _clearing.get_noise_2d(pos.x, pos.z) > 0.55:
+		return false
+	return true
+
+
+static func grass_cover(pos: Vector3) -> float:
+	_ensure_noise()
+	if not is_in_grass(pos):
+		return 0.0
+	var cl := _clearing.get_noise_2d(pos.x, pos.z)
+	return clampf((0.55 - cl) / 0.15, 0.0, 1.0)
 
 
 func tree_hit_test(pos: Vector3) -> Dictionary:
@@ -526,15 +557,15 @@ void fragment() {
 	time_mats.append(water_mat)
 
 
-func _tree_grid_add(x: float, z: float, h: float, s: float, arch: Dictionary) -> void:
+func _tree_grid_add(x: float, z: float, h: float, s: float, crown_r: float, top: float) -> void:
 	var key := Vector2i(int(floor(x / 8.0)), int(floor(z / 8.0)))
 	if not tree_grid.has(key):
 		tree_grid[key] = []
 	tree_grid[key].append({
 		"pos": Vector3(x, h, z),
-		"trunk_r": 0.42 * s,
-		"crown_r": arch["crown_r"] * s + 0.6,
-		"top": arch["height"] * 1.25 * s,
+		"trunk_r": 0.2 * s,
+		"crown_r": crown_r * s + 0.6,
+		"top": top * s,
 	})
 
 
@@ -556,158 +587,15 @@ func _make_multimesh(mesh: Mesh, transforms: Array, colors: Array, use_colors: b
 	add_child(mmi)
 
 
-func _build_tree_archetype(v: int) -> Dictionary:
-	var height := [7.4, 9.6, 5.9][v]
-	var bend := [0.85, 0.35, 1.25][v]
-	var crown_r := [2.7, 3.2, 2.3][v]
-	var cards := [80, 100, 66][v]
-	var crown_y := [5.3, 7.1, 4.4][v]
-
-	var trunks: Array = []
-	var crowns: Array = []
-	for c in 3:
-		trunks.append(_build_tree_trunk(height, bend, c))
-		crowns.append(_build_tree_crown(crown_r, crown_y, cards, c))
-	return {"trunks": trunks, "crowns": crowns, "height": height, "crown_r": crown_r}
-
-
-func _build_tree_trunk(height: float, bend: float, variant: int) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var rings := 15
-	var radial := 9
-	var seed_f := float(variant) * 13.7
-	for i in rings:
-		var t := float(i) / float(rings - 1)
-		var y := height * t
-		var bx := bend * t * t + sin(t * 5.0 + seed_f) * 0.16 * t
-		var bz := cos(t * 4.2 + seed_f) * 0.14 * t
-		var r := lerpf(0.36, 0.05, pow(t, 0.75)) + 0.14 * exp(-t * 16.0)
-		for j in radial:
-			var a := TAU * float(j) / float(radial)
-			var gnar := 1.0 + 0.1 * sin(a * 3.0 + t * 9.0 + seed_f) + 0.05 * sin(a * 7.0 - t * 14.0)
-			var px := bx + cos(a) * r * gnar
-			var pz := bz + sin(a) * r * gnar
-			st.set_color(Color(1, 1, 1, 0.0))
-			st.set_uv(Vector2(float(j) / float(radial) * 3.0, t * 5.0))
-			st.add_vertex(Vector3(px, y, pz))
-	for i in rings - 1:
-		for j in radial:
-			var j2 := (j + 1) % radial
-			var a0 := i * radial + j
-			var a1 := i * radial + j2
-			var b0 := (i + 1) * radial + j
-			var b1 := (i + 1) * radial + j2
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-	# ветви
-	for b in 6:
-		var t0 := 0.5 + float(b) * 0.072 + float(variant) * 0.02
-		var y0 := height * t0
-		var bx0 := bend * t0 * t0
-		var ang := TAU * float(b) * 0.618 + float(variant)
-		var dir := Vector3(cos(ang), 0.55 + 0.3 * sin(float(b)), sin(ang)).normalized()
-		var p0 := Vector3(bx0, y0, 0.0) + dir * 0.15
-		var p1 := p0 + dir * (1.1 + 0.5 * sin(float(b) * 2.3))
-		_add_limb(st, p0, p1, 0.075, 0.02, 5, 6, 0.0, 0.45)
-	st.index()
-	st.generate_normals()
-	return st.commit()
-
-
-func _build_tree_crown(radius: float, cy: float, count: int, variant: int) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var r := RandomNumberGenerator.new()
-	r.seed = 9001 + variant * 177 + int(radius * 10.0)
-	for i in count:
-		var th := r.randf_range(0.0, TAU)
-		var ph := acos(r.randf_range(-0.85, 1.0))
-		var rad := radius * pow(r.randf_range(0.35, 1.0), 0.55)
-		var c := Vector3(
-			sin(ph) * cos(th) * rad * 1.15,
-			cy + cos(ph) * rad * 0.72,
-			sin(ph) * sin(th) * rad * 1.15
-		)
-		var n := c - Vector3(0, cy, 0)
-		if n.length() < 0.001:
-			n = Vector3.UP
-		n = (n + Vector3(r.randf_range(-0.4, 0.4), r.randf_range(-0.2, 0.5), r.randf_range(-0.4, 0.4))).normalized()
-		var fwd := n.cross(Vector3.UP)
-		if fwd.length_squared() < 0.01:
-			fwd = n.cross(Vector3.RIGHT)
-		fwd = fwd.normalized()
-		var up := fwd.cross(n).normalized()
-		var w := r.randf_range(0.55, 1.3)
-		var hgt := r.randf_range(0.45, 1.0)
-		var yaw := r.randf_range(0.0, TAU)
-		var rot := Basis(n, yaw)
-		var f2 := (rot * fwd) * w
-		var u2 := (rot * up) * hgt
-		var flex := 0.55 + 0.45 * (rad / maxf(radius, 0.001))
-		_add_card(st, c, f2, u2, Color(1, 1, 1, flex))
-	st.index()
-	st.generate_normals()
-	return st.commit()
-
-
-func _build_bush(variant: int) -> ArrayMesh:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var r := RandomNumberGenerator.new()
-	r.seed = 4400 + variant * 91
-	var base_r := [1.15, 1.5][variant]
-	var hgt := [0.95, 1.35][variant]
-	var count := [46, 66][variant]
-	# стебли
-	for s in 5:
-		var ang := TAU * float(s) / 5.0 + float(variant)
-		var p0 := Vector3(cos(ang) * 0.1, 0.0, sin(ang) * 0.1)
-		var p1 := Vector3(cos(ang) * base_r * 0.75, hgt * 0.8, sin(ang) * base_r * 0.75)
-		_add_limb(st, p0, p1, 0.035, 0.012, 3, 5, 0.0, 0.25)
-	for i in count:
-		var th := r.randf_range(0.0, TAU)
-		var ph := acos(r.randf_range(-0.6, 1.0))
-		var rad := base_r * pow(r.randf_range(0.3, 1.0), 0.5)
-		var c := Vector3(
-			sin(ph) * cos(th) * rad,
-			hgt * 0.55 + cos(ph) * rad * 0.75,
-			sin(ph) * sin(th) * rad
-		)
-		if c.y < 0.12:
-			c.y = 0.12
-		var n := (c - Vector3(0, hgt * 0.5, 0)).normalized()
-		if n.length_squared() < 0.01:
-			n = Vector3.UP
-		var fwd := n.cross(Vector3.UP)
-		if fwd.length_squared() < 0.01:
-			fwd = n.cross(Vector3.RIGHT)
-		fwd = fwd.normalized()
-		var up := fwd.cross(n).normalized()
-		var w := r.randf_range(0.4, 0.95)
-		var hh := r.randf_range(0.35, 0.8)
-		var yaw := r.randf_range(0.0, TAU)
-		var rot := Basis(n, yaw)
-		var flex := 0.4 + 0.6 * (rad / maxf(base_r, 0.001))
-		_add_card(st, c, (rot * fwd) * w, (rot * up) * hh, Color(1, 1, 1, flex))
-	st.index()
-	st.generate_normals()
-	return st.commit()
-
-
 func _build_grass() -> ArrayMesh:
 	var st := SurfaceTool.new()
 	st.begin(Mesh.PRIMITIVE_TRIANGLES)
 	var r := RandomNumberGenerator.new()
 	r.seed = 31337
-	for b in 130:
+	for b in 40:
 		var cx := r.randf_range(-0.22, 0.22)
 		var cz := r.randf_range(-0.22, 0.22)
-		var h := r.randf_range(0.28, 0.62)
+		var h := r.randf_range(0.34, 0.72)
 		var w := r.randf_range(0.016, 0.034)
 		var lean := Vector3(r.randf_range(-0.2, 0.2), 0.0, r.randf_range(-0.2, 0.2))
 		var segs := 4
@@ -751,131 +639,153 @@ func _build_grass() -> ArrayMesh:
 	return st.commit()
 
 
-func _add_limb(st: SurfaceTool, p0: Vector3, p1: Vector3, r0: float, r1: float, segs: int, radial: int, flex0: float, flex1: float) -> void:
-	var axis := p1 - p0
-	if axis.length_squared() < 0.000001:
-		return
-	axis = axis.normalized()
-	var up := Vector3.UP if absf(axis.y) < 0.95 else Vector3.RIGHT
-	var side := axis.cross(up).normalized()
-	var up2 := side.cross(axis).normalized()
-	for i in segs + 1:
-		var t := float(i) / float(segs)
-		var c := p0.lerp(p1, t)
-		var rr := lerpf(r0, r1, t)
-		var flex := lerpf(flex0, flex1, t)
-		for j in radial + 1:
-			var a := TAU * float(j) / float(radial)
-			var off := (side * cos(a) + up2 * sin(a)) * rr
-			st.set_color(Color(1, 1, 1, flex))
-			st.set_uv(Vector2(float(j) / float(radial), t))
-			st.add_vertex(c + off)
-	for i in segs:
-		for j in radial:
-			var row := radial + 1
-			var a0 := i * row + j
-			var a1 := i * row + j + 1
-			var b0 := (i + 1) * row + j
-			var b1 := (i + 1) * row + j + 1
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-
-
-func _add_card(st: SurfaceTool, center: Vector3, right: Vector3, up: Vector3, col: Color) -> void:
-	var r0 := center - right * 0.5 - up * 0.5
-	var r1 := center + right * 0.5 - up * 0.5
-	var r2 := center + right * 0.5 + up * 0.5
-	var r3 := center - right * 0.5 + up * 0.5
-	st.set_color(col)
-	st.set_uv(Vector2(0, 0))
-	st.add_vertex(r0)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 0))
-	st.add_vertex(r1)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 1))
-	st.add_vertex(r2)
-	st.set_color(col)
-	st.set_uv(Vector2(0, 0))
-	st.add_vertex(r0)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 1))
-	st.add_vertex(r2)
-	st.set_color(col)
-	st.set_uv(Vector2(0, 1))
-	st.add_vertex(r3)
-
-
-# ---------------------------------------------------------------- материалы флоры
-func _make_foliage_material(tex: Texture2D, tint: Color, scale_v: float, alpha_cut: float) -> ShaderMaterial:
-	var m := ShaderMaterial.new()
-	var sh := Shader.new()
-	sh.code = """
-shader_type spatial;
-render_mode cull_disabled, specular_schlick_ggx, diffuse_burley;
-uniform sampler2D leaf_tex : source_color, repeat_enable;
-uniform vec3 tint : source_color = vec3(1.0);
-uniform float wind_time = 0.0;
-uniform vec3 wind_dir = vec3(1.0, 0.0, 0.0);
-uniform float wind_strength = 1.0;
-uniform float tex_scale = 1.0;
-uniform float cut = 0.4;
-varying vec3 wpos;
-
-void vertex() {
-	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	float flex = COLOR.a;
-	float phase = wp.x * 0.42 + wp.z * 0.37;
-	float gust = sin(wind_time * 1.6 + phase) * 0.55 + sin(wind_time * 3.1 + phase * 1.9) * 0.45;
-	vec3 flat_w = vec3(wind_dir.x, 0.0, wind_dir.z);
-	if (length(flat_w) < 0.0001) { flat_w = vec3(1.0, 0.0, 0.0); }
-	flat_w = normalize(flat_w);
-	float amp = wind_strength * flex;
-	vec3 delta = flat_w * (0.22 * amp * (0.4 + 0.6 * gust)) + vec3(0.0, 1.0, 0.0) * (0.1 * amp * gust);
-	wp += delta;
-	VERTEX = (inverse(MODEL_MATRIX) * vec4(wp, 1.0)).xyz;
-	wpos = wp;
-}
-
-void fragment() {
-	vec4 t = texture(leaf_tex, UV * tex_scale);
-	if (t.a < cut) discard;
-	vec3 base = t.rgb * tint * COLOR.rgb;
-	ALBEDO = base;
-	ROUGHNESS = 0.86;
-	SPECULAR = 0.35;
-}
-"""
-	m.shader = sh
-	m.set_shader_parameter("leaf_tex", tex)
-	m.set_shader_parameter("tint", tint)
-	m.set_shader_parameter("tex_scale", scale_v)
-	m.set_shader_parameter("cut", alpha_cut)
-	wind_mats.append(m)
-	return m
-
-
 func _build_vegetation() -> void:
-	var leaf_tex := _tex_leaf()
-	var foliage_a := _make_foliage_material(leaf_tex, Color(0.62, 0.86, 0.5), 1.4, 0.42)
-	var foliage_b := _make_foliage_material(leaf_tex, Color(0.5, 0.78, 0.44), 1.9, 0.42)
-	var bush_a := _make_foliage_material(leaf_tex, Color(0.44, 0.7, 0.4), 1.6, 0.4)
-	var bush_b := _make_foliage_material(leaf_tex, Color(0.36, 0.62, 0.36), 2.1, 0.4)
+	_grass_rng.seed = 0xF00D_5EED
+	var pine_mesh := _glb_mesh(PineScene, "pine_tree")
+	var birch_mesh := _glb_mesh(BirchScene, "birch_tree")
+	var bush_mesh := _glb_mesh(BushScene, "bush")
+	var rock_mesh := _glb_mesh(RockScene, "rock")
+	var pine_tf: Array = []
+	var birch_tf: Array = []
+	var half := WORLD_SIZE * 0.5 - 14.0
+	var step := 24.0
+	var z := -half
+	while z <= half:
+		var x := -half
+		while x <= half:
+			var fx := x + _grass_rng.randf_range(-10.0, 10.0)
+			var fz := z + _grass_rng.randf_range(-10.0, 10.0)
+			var f: float = _forest.get_noise_2d(fx, fz)
+			var cl: float = _clearing.get_noise_2d(fx, fz)
+			if f > -0.08 and cl < 0.42:
+				var h := height_at(fx, fz)
+				var n := normal_at(fx, fz)
+				if h > WATER_LEVEL + 0.7 and h < 30.0 and n.y > 0.74:
+					var ds := sqrt(fx * fx + fz * fz)
+					if ds > 14.0:
+						var yaw := _grass_rng.randf_range(0.0, TAU)
+						var s := _grass_rng.randf_range(0.72, 1.32)
+						var sy := _grass_rng.randf_range(0.8, 1.25)
+						var b := Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(s, sy, s))
+						var xf := Transform3D(b, Vector3(fx, h - 0.1, fz))
+						if f > -0.01:
+							pine_tf.append(xf)
+							_tree_grid_add(fx, fz, h, s, 1.6, 4.2)
+						else:
+							birch_tf.append(xf)
+							_tree_grid_add(fx, fz, h, s, 1.5, 4.2)
+						_add_tree_collider(xf, s, sy)
+			x += step
+		z += step
+	_make_multimesh(pine_mesh, pine_tf, [], false)
+	_make_multimesh(birch_mesh, birch_tf, [], false)
 
-	var bark := _make_pbr_material({
-		"albedo": Color(0.26, 0.2, 0.15),
-		"metallic": 0.0,
-		"roughness": 0.95,
-		"detail": _tex_bark(),
-		"detail_amount": 0.55,
-		"detail_scale": Vector2(2.0, 0.5),
-		"vertex_color_mix": 1.0,
-	})
-	var grass_blade := ShaderMaterial.new()
+	var bush_tf: Array = []
+	var halfb := WORLD_SIZE * 0.5 - 18.0
+	var zb := -halfb
+	var bush_cap := 900
+	while zb <= halfb and bush_tf.size() < bush_cap:
+		var xb := -halfb
+		while xb <= halfb and bush_tf.size() < bush_cap:
+			var bx := xb + _grass_rng.randf_range(-4.0, 4.0)
+			var bz := zb + _grass_rng.randf_range(-4.0, 4.0)
+			var bf: float = _forest.get_noise_2d(bx, bz)
+			var bcl: float = _clearing.get_noise_2d(bx, bz)
+			if bf > -0.16 and bcl < 0.5:
+				var bh := height_at(bx, bz)
+				var bn := normal_at(bx, bz)
+				if bh > WATER_LEVEL + 0.5 and bn.y > 0.66:
+					var bds := sqrt(bx * bx + bz * bz)
+					if bds > 11.0:
+						var r := _grass_rng.randf_range(1.35, 2.35)
+						var s2 := _grass_rng.randf_range(0.75, 1.3)
+						var yaw2 := _grass_rng.randf_range(0.0, TAU)
+						var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, _grass_rng.randf_range(0.7, 1.1), s2))
+						bush_tf.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
+						bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
+			xb += 8.0
+		zb += 8.0
+	_make_multimesh(bush_mesh, bush_tf, [], false)
+
+	var rock_tf: Array = []
+	var tries := 0
+	while rock_tf.size() < 140 and tries < 4000:
+		tries += 1
+		var rx := _grass_rng.randf_range(-460.0, 460.0)
+		var rz := _grass_rng.randf_range(-460.0, 460.0)
+		var rh := height_at(rx, rz)
+		if rh < WATER_LEVEL + 0.4 or rh > 30.0:
+			continue
+		var rn := normal_at(rx, rz)
+		if rn.y < 0.62:
+			continue
+		if _clearing.get_noise_2d(rx, rz) > 0.6:
+			continue
+		if sqrt(rx * rx + rz * rz) < 12.0:
+			continue
+		var rs := _grass_rng.randf_range(0.6, 2.1)
+		var ryaw := _grass_rng.randf_range(0.0, TAU)
+		var rb := Basis(Vector3.UP, ryaw) * Basis.from_scale(Vector3(rs, rs * _grass_rng.randf_range(0.6, 1.0), rs))
+		var rxf := Transform3D(rb, Vector3(rx, rh - 0.12 * rs, rz))
+		rock_tf.append(rxf)
+		_add_rock_collider(rxf, rs)
+	_make_multimesh(rock_mesh, rock_tf, [], false)
+
+	_build_grass_carpet()
+
+
+func _glb_mesh(scene: PackedScene, want: String) -> Mesh:
+	var inst: Node = scene.instantiate()
+	var mi := _find_mesh(inst, want)
+	var mesh: Mesh = mi.mesh if mi != null else null
+	if mesh == null:
+		push_error("%s.glb: MeshInstance3D не найден" % want)
+	inst.free()
+	return mesh
+
+
+func _find_mesh(n: Node, want: String) -> MeshInstance3D:
+	if n is MeshInstance3D and String(n.name) == want:
+		return n as MeshInstance3D
+	for c in n.get_children():
+		var r := _find_mesh(c, want)
+		if r != null:
+			return r
+	return null
+
+
+func _add_tree_collider(xf: Transform3D, s: float, sy: float) -> void:
+	var body := StaticBody3D.new()
+	body.collision_layer = 1
+	body.collision_mask = 0
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	var h := 3.6 * s * sy
+	box.size = Vector3(0.34 * s, h, 0.34 * s)
+	cs.shape = box
+	cs.position = Vector3(0.0, h * 0.5 - 0.1, 0.0)
+	body.add_child(cs)
+	body.position = xf.origin
+	add_child(body)
+
+
+func _add_rock_collider(xf: Transform3D, s: float) -> void:
+	var body := StaticBody3D.new()
+	body.collision_layer = 1
+	body.collision_mask = 0
+	var cs := CollisionShape3D.new()
+	var box := BoxShape3D.new()
+	var bh := 0.6 * s
+	box.size = Vector3(0.95 * s, bh, 0.85 * s)
+	cs.shape = box
+	cs.position = Vector3(0.0, bh * 0.35, 0.0)
+	body.add_child(cs)
+	body.position = xf.origin
+	add_child(body)
+
+
+func _build_grass_carpet() -> void:
+	grass_mat = ShaderMaterial.new()
 	var gsh := Shader.new()
 	gsh.code = """
 shader_type spatial;
@@ -883,6 +793,9 @@ render_mode cull_disabled, specular_schlick_ggx, diffuse_burley;
 uniform float wind_time = 0.0;
 uniform vec3 wind_dir = vec3(1.0, 0.0, 0.0);
 uniform float wind_strength = 1.0;
+uniform vec3 flatten_pos = vec3(0.0, -9999.0, 0.0);
+uniform float flatten_radius = 0.0;
+uniform float flatten_strength = 0.0;
 void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	float flex = COLOR.a;
@@ -893,6 +806,18 @@ void vertex() {
 	flat_w = normalize(flat_w);
 	wp += flat_w * (wind_strength * flex * 0.3 * (0.35 + 0.65 * gust))
 		+ vec3(0.0, 1.0, 0.0) * (wind_strength * flex * 0.12 * gust);
+	vec3 iorigin = (MODEL_MATRIX * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	float d = length(iorigin.xz - flatten_pos.xz);
+	float w = (1.0 - smoothstep(flatten_radius * 0.4, max(flatten_radius, 0.01), d)) * flatten_strength;
+	if (w > 0.003) {
+		float rel = max(wp.y - iorigin.y, 0.0);
+		wp.y = iorigin.y + rel * mix(1.0, 0.05, w);
+		vec2 away = iorigin.xz - flatten_pos.xz;
+		float al = length(away);
+		if (al > 0.0001) {
+			wp.xz += (away / al) * w * rel * 0.6;
+		}
+	}
 	VERTEX = (inverse(MODEL_MATRIX) * vec4(wp, 1.0)).xyz;
 }
 void fragment() {
@@ -903,144 +828,70 @@ void fragment() {
 	SPECULAR = 0.3;
 }
 """
-	grass_blade.shader = gsh
-	wind_mats.append(grass_blade)
+	grass_mat.shader = gsh
+	wind_mats.append(grass_mat)
+	grass_mesh = _build_grass()
+	grass_mesh.surface_set_material(0, grass_mat)
+	grass_mm = MultiMeshInstance3D.new()
+	grass_mm.name = "GrassCarpet"
+	grass_mm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+	add_child(grass_mm)
+	grass_ready = true
+	refill_grass(Vector3.ZERO)
 
-	var archetypes: Array = []
-	for v in 3:
-		archetypes.append(_build_tree_archetype(v))
-	var crown_mats := [foliage_a, foliage_b, foliage_a]
 
-	for vi in 3:
-		var arch: Dictionary = archetypes[vi]
-		for ci in 3:
-			arch["trunks"][ci].surface_set_material(0, bark)
-			arch["crowns"][ci].surface_set_material(0, crown_mats[vi])
-		arch["crown_r"] = [2.7, 3.2, 2.3][vi]
-
-	var forest_pts: Array = []
-	var half := WORLD_SIZE * 0.5 - 14.0
-	var step := 11.0
-	var z := -half
-	while z <= half:
-		var x := -half
-		while x <= half:
-			var fx := x + rng.randf_range(-4.5, 4.5)
-			var fz := z + rng.randf_range(-4.5, 4.5)
-			var f: float = _forest.get_noise_2d(fx, fz)
-			var cl: float = _clearing.get_noise_2d(fx, fz)
-			if f > -0.08 and cl < 0.42:
-				var h := height_at(fx, fz)
-				var n := normal_at(fx, fz)
-				if h > WATER_LEVEL + 0.7 and h < 30.0 and n.y > 0.74:
-					var ds := sqrt(fx * fx + fz * fz)
-					if ds > 14.0:
-						forest_pts.append({"x": fx, "z": fz, "h": h, "f": f})
-			x += step
-		z += step
-
-	var per_arch: Array = [[], [], []]
-	for p in forest_pts:
-		var f2: float = p["f"]
-		var idx := 0
-		if f2 > 0.22:
-			idx = 1
-		elif f2 > 0.04:
-			idx = 2
-		per_arch[idx].append(p)
-
-	for vi in 3:
-		var pts: Array = per_arch[vi]
-		var arch2: Dictionary = archetypes[vi]
-		for ci in 3:
-			var tr_list: Array = []
-			var cr_list: Array = []
-			var tf_list: Array = []
-			for i in range(ci, pts.size(), 3):
-				var p: Dictionary = pts[i]
-				var px: float = p["x"]
-				var pz: float = p["z"]
-				var ph: float = p["h"]
-				var yaw := rng.randf_range(0.0, TAU)
-				var s := rng.randf_range(0.72, 1.32)
-				var sy := rng.randf_range(0.8, 1.25)
-				var tint := rng.randf_range(0.82, 1.14)
-				var b := Basis(Vector3.UP, yaw) * Basis.from_scale(Vector3(s, sy, s))
-				var xf := Transform3D(b, Vector3(px, ph - 0.12, pz))
-				tr_list.append(xf)
-				cr_list.append(xf)
-				tf_list.append(Color(tint * rng.randf_range(0.94, 1.06), tint * rng.randf_range(0.9, 1.0), tint * rng.randf_range(0.82, 0.95), 1.0))
-				_tree_grid_add(px, pz, ph, s, arch2)
-			_make_multimesh(arch2["trunks"][ci], tr_list, tf_list, true)
-			_make_multimesh(arch2["crowns"][ci], cr_list, tf_list, true)
-
-	var bush_tr: Array = []
-	var bush_variant: Array = []
-	var bush_tint: Array = []
-	var halfb := WORLD_SIZE * 0.5 - 18.0
-	var zb := -halfb
-	while zb <= halfb:
-		var xb := -halfb
-		while xb <= halfb:
-			var bx := xb + rng.randf_range(-4.0, 4.0)
-			var bz := zb + rng.randf_range(-4.0, 4.0)
-			var bf: float = _forest.get_noise_2d(bx, bz)
-			var bcl: float = _clearing.get_noise_2d(bx, bz)
-			if bf > -0.16 and bcl < 0.5:
-				var bh := height_at(bx, bz)
-				var bn := normal_at(bx, bz)
-				if bh > WATER_LEVEL + 0.5 and bn.y > 0.66:
-					var bds := sqrt(bx * bx + bz * bz)
-					if bds > 11.0:
-						var r := rng.randf_range(1.35, 2.35)
-						var s2 := rng.randf_range(0.75, 1.3)
-						var yaw2 := rng.randf_range(0.0, TAU)
-						var bb := Basis(Vector3.UP, yaw2) * Basis.from_scale(Vector3(s2, rng.randf_range(0.7, 1.1), s2))
-						bush_tr.append(Transform3D(bb, Vector3(bx, bh - 0.06, bz)))
-						bush_variant.append(rng.randi_range(0, 1))
-						bush_tint.append(Color(rng.randf_range(0.8, 1.15), rng.randf_range(0.85, 1.1), rng.randf_range(0.75, 1.05), 1.0))
-						bush_points.append({"pos": Vector3(bx, bh, bz), "r": r * s2})
-			xb += 8.0
-		zb += 8.0
-
-	var bush_mats := [bush_a, bush_b]
-	for variant in 2:
-		var list: Array = []
-		var tint: Array = []
-		for i in bush_tr.size():
-			if bush_variant[i] == variant:
-				list.append(bush_tr[i])
-				tint.append(bush_tint[i])
-		var bm := _build_bush(variant)
-		bm.surface_set_material(0, bush_mats[variant])
-		_make_multimesh(bm, list, tint, true)
-
-	var grass_list: Array = []
-	var grass_tint: Array = []
-	var halfg := WORLD_SIZE * 0.5 - 8.0
-	var target := 26000
-	var tries := 0
-	while grass_list.size() < target and tries < target * 6:
-		tries += 1
-		var gx := rng.randf_range(-halfg, halfg)
-		var gz := rng.randf_range(-halfg, halfg)
+func refill_grass(center: Vector3) -> void:
+	if grass_mm == null or grass_mesh == null:
+		return
+	grass_center = center
+	var tf: Array = []
+	var tint: Array = []
+	var radius := 42.0
+	var attempts := 0
+	while tf.size() < 7000 and attempts < 30000:
+		attempts += 1
+		var ang := _grass_rng.randf_range(0.0, TAU)
+		var dist := sqrt(_grass_rng.randf_range(0.0, 1.0)) * radius
+		var gx := center.x + cos(ang) * dist
+		var gz := center.z + sin(ang) * dist
+		if absf(gx) > WORLD_SIZE * 0.5 - 4.0 or absf(gz) > WORLD_SIZE * 0.5 - 4.0:
+			continue
 		var gh := height_at(gx, gz)
 		if gh < WATER_LEVEL + 0.45 or gh > 28.0:
 			continue
-		var gn := normal_at(gx, gz)
-		if gn.y < 0.66:
+		if _clearing.get_noise_2d(gx, gz) > 0.55:
 			continue
-		var cl2: float = _clearing.get_noise_2d(gx, gz)
-		if cl2 > 0.55:
-			continue
-		var gyaw := rng.randf_range(0.0, TAU)
-		var gs := rng.randf_range(0.7, 1.5)
-		var gb := Basis(Vector3.UP, gyaw) * Basis.from_scale(Vector3(gs, rng.randf_range(0.65, 1.4), gs))
-		grass_list.append(Transform3D(gb, Vector3(gx, gh - 0.03, gz)))
-		grass_tint.append(Color(rng.randf_range(0.75, 1.2), rng.randf_range(0.8, 1.15), rng.randf_range(0.6, 1.0), 1.0))
-	var gmesh := _build_grass()
-	gmesh.surface_set_material(0, grass_blade)
-	_make_multimesh(gmesh, grass_list, grass_tint, true)
+		var gyaw := _grass_rng.randf_range(0.0, TAU)
+		var gs := _grass_rng.randf_range(0.7, 1.5)
+		var gb := Basis(Vector3.UP, gyaw) * Basis.from_scale(Vector3(gs, _grass_rng.randf_range(0.65, 1.4), gs))
+		tf.append(Transform3D(gb, Vector3(gx, gh - 0.03, gz)))
+		tint.append(Color(_grass_rng.randf_range(0.75, 1.2), _grass_rng.randf_range(0.8, 1.15), _grass_rng.randf_range(0.6, 1.0), 1.0))
+	var mm := MultiMesh.new()
+	mm.transform_format = MultiMesh.TRANSFORM_3D
+	mm.mesh = grass_mesh
+	mm.use_colors = true
+	mm.instance_count = tf.size()
+	for i in tf.size():
+		mm.set_instance_transform(i, tf[i])
+		mm.set_instance_color(i, tint[i])
+	grass_mm.multimesh = mm
+
+
+func set_grass_flatten(pos: Vector3, radius: float, strength: float) -> void:
+	if grass_mat == null:
+		return
+	grass_mat.set_shader_parameter("flatten_pos", pos)
+	grass_mat.set_shader_parameter("flatten_radius", radius)
+	grass_mat.set_shader_parameter("flatten_strength", strength)
+
+
+func _update_grass_carpet() -> void:
+	if not grass_ready or follow_target == null or not is_instance_valid(follow_target):
+		return
+	var flat := follow_target.global_position - grass_center
+	flat.y = 0.0
+	if flat.length_squared() > 81.0:
+		refill_grass(follow_target.global_position)
 
 
 # ---------------------------------------------------------------- пыльца-ветер
@@ -1068,7 +919,9 @@ func _build_pollen() -> void:
 		Color(1, 0.93, 0.55, 0.75),
 		Color(0.95, 0.9, 0.6, 0.0),
 	])
-	pm.color_ramp = grad
+	var grad_tex := GradientTexture1D.new()
+	grad_tex.gradient = grad
+	pm.color_ramp = grad_tex
 	pollen.process_material = pm
 
 	var st := SurfaceTool.new()
@@ -1281,46 +1134,6 @@ func add_hoof_track(pos: Vector3, dir: Vector3, severity: String) -> Node3D:
 
 
 # ---------------------------------------------------------------- PBR-шейдер-фабрика
-func _make_pbr_material(cfg: Dictionary) -> ShaderMaterial:
-	var m := ShaderMaterial.new()
-	var sh := Shader.new()
-	sh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx, diffuse_burley;
-uniform vec4 albedo : source_color = vec4(1.0);
-uniform float metallic : hint_range(0.0, 1.0) = 0.0;
-uniform float roughness : hint_range(0.0, 1.0) = 0.8;
-uniform sampler2D detail_tex : source_color, repeat_enable;
-uniform vec2 detail_scale = vec2(1.0);
-uniform float detail_amount : hint_range(0.0, 1.0) = 0.0;
-uniform float vertex_color_mix : hint_range(0.0, 1.0) = 0.0;
-void fragment() {
-	vec3 base = albedo.rgb;
-	if (vertex_color_mix > 0.0) {
-		base = mix(base, base * COLOR.rgb, vertex_color_mix);
-	}
-	if (detail_amount > 0.0) {
-		vec3 d = texture(detail_tex, UV * detail_scale).rgb;
-		base = mix(base, base * (0.55 + d), detail_amount);
-	}
-	ALBEDO = base;
-	METALLIC = metallic;
-	ROUGHNESS = roughness;
-	SPECULAR = 0.5;
-}
-"""
-	m.shader = sh
-	m.set_shader_parameter("albedo", cfg.get("albedo", Color.WHITE))
-	m.set_shader_parameter("metallic", cfg.get("metallic", 0.0))
-	m.set_shader_parameter("roughness", cfg.get("roughness", 0.8))
-	m.set_shader_parameter("detail_tex", cfg.get("detail", _tex_white()))
-	m.set_shader_parameter("detail_scale", cfg.get("detail_scale", Vector2(1, 1)))
-	m.set_shader_parameter("detail_amount", cfg.get("detail_amount", 0.0))
-	m.set_shader_parameter("vertex_color_mix", cfg.get("vertex_color_mix", 0.0))
-	return m
-
-
-# ---------------------------------------------------------------- тактильные текстуры
 func _nz(freq: float, seed_v: int, octaves: int = 4, type: int = FastNoiseLite.TYPE_SIMPLEX) -> FastNoiseLite:
 	var n := FastNoiseLite.new()
 	n.noise_type = type
@@ -1440,59 +1253,6 @@ func _tex_rock_normal() -> ImageTexture:
 	return ImageTexture.create_from_image(_normal_from_height(hmap, 256, 4.2))
 
 
-func _tex_leaf() -> ImageTexture:
-	var size := 128
-	var img := Image.create(size, size, false, Image.FORMAT_RGBA8)
-	img.fill(Color(0, 0, 0, 0))
-	var r := RandomNumberGenerator.new()
-	r.seed = 60613
-	for i in 36:
-		var cx := r.randf_range(20, size - 20)
-		var cy := r.randf_range(20, size - 20)
-		var rx := r.randf_range(7, 15)
-		var ry := r.randf_range(4, 8)
-		var ang := r.randf_range(0.0, TAU)
-		var bright := r.randf_range(0.7, 1.3)
-		var tint := Color(0.42 * bright, 0.66 * bright, 0.24 * bright, 1.0)
-		var tint2 := Color(0.3 * bright, 0.5 * bright, 0.17 * bright, 1.0)
-		var ca := cos(ang)
-		var sa := sin(ang)
-		var x0 := maxi(0, int(cx - rx - 2))
-		var x1 := mini(size - 1, int(cx + rx + 2))
-		var y0 := maxi(0, int(cy - ry - 2))
-		var y1 := mini(size - 1, int(cy + ry + 2))
-		for y in range(y0, y1 + 1):
-			for x in range(x0, x1 + 1):
-				var dx := float(x) - cx
-				var dy := float(y) - cy
-				var lx := dx * ca + dy * sa
-				var ly := -dx * sa + dy * ca
-				var d := (lx * lx) / (rx * rx) + (ly * ly) / (ry * ry)
-				if d <= 1.0:
-					var vein := 1.0 - smoothstep(0.0, 0.16, absf(ly) / maxf(ry, 0.001))
-					var c := tint.lerp(tint2, vein * 0.6 + d * 0.35)
-					img.set_pixel(x, y, c)
-	return ImageTexture.create_from_image(img)
-
-
-func _tex_bark() -> ImageTexture:
-	var n1 := _nz(0.03, 101, 4, FastNoiseLite.TYPE_PERLIN)
-	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
-	for y in 128:
-		for x in 128:
-			var v := n1.get_noise_2d(float(x) * 0.5, float(y) * 3.5) * 0.5 + 0.5
-			var ridge := 1.0 - absf(v - 0.5) * 2.0
-			var g := 0.4 + ridge * 0.6
-			img.set_pixel(x, y, Color(g, g, g, 1.0))
-	return ImageTexture.create_from_image(img)
-
-
-func _tex_white() -> ImageTexture:
-	var img := Image.create(8, 8, false, Image.FORMAT_RGBA8)
-	img.fill(Color(0.5, 0.5, 0.5, 1.0))
-	return ImageTexture.create_from_image(img)
-
-
 func _tex_ripple_normal() -> ImageTexture:
 	var n1 := _nz(0.05, 111, 4, FastNoiseLite.TYPE_PERLIN)
 	var n2 := _nz(0.12, 112, 3, FastNoiseLite.TYPE_PERLIN)
@@ -1530,6 +1290,7 @@ func _process(delta: float) -> void:
 	_update_time(delta)
 	_update_shader_globals()
 	_update_pollen()
+	_update_grass_carpet()
 
 
 func _update_wind(delta: float) -> void:
