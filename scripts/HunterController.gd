@@ -9,6 +9,10 @@ signal noise_changed(v: float)
 signal breath_changed(holding: bool)
 signal stamina_changed(v: float)
 signal pose_changed(pose: String)
+signal call_used(pos: Vector3)
+signal sense_toggled(on: bool)
+signal binocular_toggled(on: bool)
+signal inspect_pressed()
 
 const WorldScript := preload("res://scripts/WorldAndNature.gd")
 
@@ -57,6 +61,13 @@ var in_bush := false
 var concealment := 0.0
 var in_grass := false
 var grass_cover := 0.0
+
+var health := 100.0
+var max_health := 100.0
+var damage_flash := 0.0
+var binocular := false
+var sense_on := false
+var _attack_cooldown := 0.0
 
 var mouse_yaw := 0.0
 var cam_pitch := -0.05
@@ -136,6 +147,17 @@ func _unhandled_input(event: InputEvent) -> void:
 				prone = true
 				crouched = false
 			pose_changed.emit(_pose_name())
+		elif event.keycode == KEY_Q:
+			sense_on = not sense_on
+			sense_toggled.emit(sense_on)
+		elif event.keycode == KEY_C:
+			var fwd_call := -global_transform.basis.z
+			call_used.emit(global_position + fwd_call * 14.0 + Vector3(0.0, 1.2, 0.0))
+		elif event.keycode == KEY_B:
+			binocular = not binocular
+			binocular_toggled.emit(binocular)
+		elif event.keycode == KEY_E:
+			inspect_pressed.emit()
 
 
 func _physics_process(delta: float) -> void:
@@ -186,6 +208,12 @@ func _physics_process(delta: float) -> void:
 		stamina_hold = 1.4
 
 	move_and_slide()
+
+	if damage_flash > 0.0:
+		damage_flash = maxf(0.0, damage_flash - delta * 1.3)
+	_attack_cooldown = maxf(0.0, _attack_cooldown - delta)
+	if health <= 0.0:
+		_respawn()
 
 	_update_stamina(delta, input_dir)
 	_update_breath(delta)
@@ -366,6 +394,32 @@ func _update_recoil(delta: float) -> void:
 func add_recoil(pitch_deg: float, yaw_deg: float) -> void:
 	recoil_vel += deg_to_rad(pitch_deg) * 14.0
 	recoil_yaw_vel += deg_to_rad(yaw_deg) * 14.0
+
+
+func take_damage(amount: float) -> void:
+	if health <= 0.0:
+		return
+	health = maxf(0.0, health - amount)
+	damage_flash = 1.0
+	noise_spike = maxf(noise_spike, 0.8)
+	if health <= 0.0:
+		damage_flash = 1.0
+
+
+func can_take_hit() -> bool:
+	return _attack_cooldown <= 0.0 and health > 0.0
+
+
+func notify_hit_landed() -> void:
+	_attack_cooldown = 1.4
+
+
+func _respawn() -> void:
+	health = max_health
+	position = Vector3(0.0, WorldScript.height_at(0.0, 0.0) + 2.0, 0.0)
+	velocity = Vector3.ZERO
+	damage_flash = 1.0
+	stamina = 100.0
 
 
 func get_horizontal_speed() -> float:

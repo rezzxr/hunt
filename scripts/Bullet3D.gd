@@ -127,7 +127,12 @@ func _handle_hit(r: Dictionary) -> void:
 			animal = animal.get_parent()
 		if animal != null:
 			var dmg: float = DAMAGE.get(region, 45.0)
-			animal.apply_hit(region, dmg, velocity.normalized(), pos)
+			var dist := 0.0
+			if shooter != null and shooter.get("camera") != null:
+				var eye: Camera3D = shooter.get("camera")
+				dist = eye.global_position.distance_to(pos)
+			var energy := 0.5 * 0.008 * velocity.length_squared()
+			animal.apply_hit(region, dmg, velocity.normalized(), pos, dist, energy)
 		_burst(pos, n, Color(0.55, 0.03, 0.02), 26, 5.5, 9.0)
 		_burst(pos, n, Color(0.22, 0.01, 0.01), 14, 2.5, 5.0)
 		_splat(pos, n, Color(0.28, 0.015, 0.01, 0.9), 0.85, 90.0)
@@ -158,13 +163,16 @@ func _draw_tracer() -> void:
 		return
 	cam = get_viewport().get_camera_3d()
 	var cam_pos := cam.global_position if cam != null else global_position + Vector3.UP * 2.0
-	im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, mat)
+	# вся геометрия собирается заранее: surface_begin/end не вызываются,
+	# если отрезок короче0.05 м или массив вершин пуст (защита от «No vertices were added»)
+	var verts := PackedVector3Array()
+	var cols := PackedColorArray()
 	var count := trail.size()
 	for i in range(count - 1):
 		var p0: Vector3 = trail[i]
 		var p1: Vector3 = trail[i + 1]
 		var d := p1 - p0
-		if d.length_squared() < 0.000001:
+		if d.length_squared() < 0.0025:
 			continue
 		var side := d.cross(cam_pos - p0)
 		if side.length_squared() < 0.0000001:
@@ -174,22 +182,19 @@ func _draw_tracer() -> void:
 		var f1 := float(i + 1) / float(count - 1)
 		var a0 := f0 * f0 * 0.9 + 0.1
 		var a1 := f1 * f1 * 0.9 + 0.1
-		var a := p0 + side
-		var b := p0 - side
-		var c := p1 + side
-		var dd := p1 - side
-		im.surface_set_color(Color(1, 1, 1, a0))
-		im.surface_add_vertex(a)
-		im.surface_set_color(Color(1, 1, 1, a0))
-		im.surface_add_vertex(b)
-		im.surface_set_color(Color(1, 1, 1, a1))
-		im.surface_add_vertex(c)
-		im.surface_set_color(Color(1, 1, 1, a0))
-		im.surface_add_vertex(b)
-		im.surface_set_color(Color(1, 1, 1, a1))
-		im.surface_add_vertex(dd)
-		im.surface_set_color(Color(1, 1, 1, a1))
-		im.surface_add_vertex(c)
+		var va := p0 + side
+		var vb := p0 - side
+		var vc := p1 + side
+		var vd := p1 - side
+		verts.append_array([va, vb, vc, vb, vd, vc])
+		for k in 6:
+			cols.append(Color(1, 1, 1, a0 if k in [0, 1, 3] else a1))
+	if verts.is_empty():
+		return
+	im.surface_begin(Mesh.PRIMITIVE_TRIANGLES, mat)
+	for i in verts.size():
+		im.surface_set_color(cols[i])
+		im.surface_add_vertex(verts[i])
 	im.surface_end()
 
 

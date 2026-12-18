@@ -36,8 +36,8 @@ def clean_scene() -> None:
     world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
     if bg is not None:
-        bg.inputs[0].default_value = (0.12, 0.12, 0.14, 1.0)
-        bg.inputs[1].default_value = 0.5
+        bg.inputs[0].default_value = (1.0, 1.0, 1.0, 1.0)
+        bg.inputs[1].default_value = 1.0
 
 
 def new_object(name: str, bm: bmesh.types.BMesh) -> bpy.types.Object:
@@ -126,7 +126,7 @@ def shade_auto(ob: bpy.types.Object, angle_deg: float = 55.0) -> None:
     ob.select_set(False)
 
 
-def smart_uv(ob: bpy.types.Object, angle_deg: float = 66.0, margin: float = 0.02) -> None:
+def smart_uv(ob: bpy.types.Object, angle_deg: float = 66.0, margin: float = 0.08) -> None:
     bpy.context.view_layer.objects.active = ob
     ob.select_set(True)
     bpy.ops.object.mode_set(mode="EDIT")
@@ -195,7 +195,8 @@ def bake_color(ob: bpy.types.Object, out_dir: str, tex_size: int = 256, prefix: 
     bpy.ops.object.select_all(action="DESELECT")
     ob.select_set(True)
     bpy.context.view_layer.objects.active = ob
-    bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, margin=4, use_clear=True,
+    # pass_filter={"COLOR"} — строго альбедо без теней и освещения
+    bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, margin=8, use_clear=True,
                         use_selected_to_active=False, use_split_materials=False)
     for mat, node, img in active_nodes:
         path: str = os.path.join(out_dir, f"{prefix}_{mat.name}_col.png")

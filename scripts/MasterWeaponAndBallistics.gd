@@ -12,7 +12,9 @@ const BulletScript := preload("res://scripts/Bullet3D.gd")
 const RifleScene := preload("res://assets/models/rifle.glb")
 
 const BASE_FOV := 76.0
-const SCOPE_FOV := 16.0
+const BINOCULAR_FOV := 7.6
+const ZOOM_STEPS: Array = [4.0, 6.0, 8.0, 12.0, 16.0]
+const ZOOM_FOVS: Array = [22.0, 16.0, 11.5, 8.0, 5.5]
 const MAG_SIZE := 5
 const BOLT_TIME := 0.92
 const RELOAD_TIME := 2.15
@@ -36,6 +38,9 @@ var fire_held := false
 var aim_held := false
 var aiming := false
 var aim_blend := 0.0
+var zoom_index := 0
+var zoom_x := 4.0
+var scope_fov := 22.0
 var ammo := MAG_SIZE
 var reloading := false
 var reload_t := 0.0
@@ -84,6 +89,15 @@ func _unhandled_input(event: InputEvent) -> void:
 			fire_held = mb.pressed
 		elif mb.button_index == MOUSE_BUTTON_RIGHT:
 			aim_held = mb.pressed
+		elif mb.pressed and aim_held:
+			if mb.button_index == MOUSE_BUTTON_WHEEL_UP and zoom_index < ZOOM_STEPS.size() - 1:
+				zoom_index += 1
+				_refresh_zoom()
+				sfx.emit("zoom")
+			elif mb.button_index == MOUSE_BUTTON_WHEEL_DOWN and zoom_index > 0:
+				zoom_index -= 1
+				_refresh_zoom()
+				sfx.emit("zoom")
 	elif event is InputEventKey and event.pressed and not event.echo:
 		if event.keycode == KEY_R:
 			_try_reload()
@@ -105,15 +119,29 @@ func can_fire() -> bool:
 	return not bolt_active and not reloading and ammo > 0 and fire_cooldown <= 0.0 and world != null
 
 
+func _refresh_zoom() -> void:
+	zoom_index = clampi(zoom_index, 0, ZOOM_STEPS.size() - 1)
+	zoom_x = float(ZOOM_STEPS[zoom_index])
+	scope_fov = float(ZOOM_FOVS[zoom_index])
+
+
 func _update_aim(delta: float) -> void:
 	aiming = aim_held and not reloading and not bolt_active and Input.mouse_mode == Input.MOUSE_MODE_CAPTURED
+	if not aiming and aim_blend < 0.01 and zoom_index != 0:
+		zoom_index = 0
+		_refresh_zoom()
 	if controller != null:
 		controller.aiming = aiming
 	var target := 1.0 if aiming else 0.0
 	var rate := 8.5 if aiming else 6.5
 	aim_blend = lerpf(aim_blend, target, 1.0 - exp(-rate * delta))
 	if camera != null:
-		camera.fov = lerpf(BASE_FOV, SCOPE_FOV, aim_blend)
+		var target_fov := BASE_FOV
+		if controller != null and controller.binocular and not aiming:
+			target_fov = BINOCULAR_FOV
+		elif aiming:
+			target_fov = scope_fov
+		camera.fov = lerpf(camera.fov, target_fov, 1.0 - exp(-10.0 * delta))
 	if scope_overlay != null:
 		scope_overlay.visible = aim_blend > 0.02
 	var vm_off := aim_blend > 0.5
@@ -264,7 +292,7 @@ func _update_overlay(delta: float) -> void:
 	if vr.y > 0.0:
 		aspect = vr.x / vr.y
 	var half_tan := tan(deg_to_rad(maxf(camera.fov, 0.1) * 0.5))
-	var scope_r := 0.5 * tan(deg_to_rad(SCOPE_FOV * 0.5)) / maxf(half_tan, 0.0001)
+	var scope_r := 0.5 * tan(deg_to_rad(maxf(scope_fov, 0.1) * 0.5)) / maxf(half_tan, 0.0001)
 	var par := Vector2(-sway_off.x, sway_off.y) * 1.6
 	par.x += sin(breath_t * 2.0) * 0.0016
 	par.y += sin(breath_t) * 0.0022
