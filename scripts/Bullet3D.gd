@@ -262,7 +262,9 @@ func _burst(pos: Vector3, n: Vector3, color: Color, count: int, speed: float, si
 	var grad := Gradient.new()
 	grad.offsets = PackedFloat32Array([0.0, 0.3, 1.0])
 	grad.colors = PackedColorArray([Color(1, 1, 1, 1), Color(1, 1, 1, 0.85), Color(1, 1, 1, 0.0)])
-	pm.color_ramp = grad
+	var grad_tex := GradientTexture1D.new()
+	grad_tex.gradient = grad
+	pm.color_ramp = grad_tex
 	p.process_material = pm
 	p.position = pos - n * 0.03
 	var root := get_tree().current_scene

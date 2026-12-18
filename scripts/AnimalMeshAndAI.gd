@@ -1,7 +1,7 @@
 extends CharacterBody3D
-## AnimalMeshAndAI.gd — процедурная анатомия зверя (SurfaceTool: мускулистое тело, шея, голова,
-## уши, ветвистые рога/клыки, щетина, 4 суставчатые ноги с процедурной походкой), анатомические
-## хитбоксы (мозг/сердце/лёгкие/корпус), конечный автомат ИИ с NavigationAgent3D, три органа
+## AnimalMeshAndAI.gd — скиннинг-модель зверя из assets/models/*.glb (скелет + AnimationPlayer:
+## Idle/Walk/Run/Graze/Death), анатомические хитбоксы на костях скелета (мозг/сердце/лёгкие/корпус,
+## позиции костей через get_bone_global_pose), конечный автомат ИИ с NavigationAgent3D, три органа
 ## чувств (зрение-конус+рейкаст, слух, обоняние по вектору ветра) и система выслеживания:
 ## светящиеся следы крови и копытные отпечатки с тяжестью ранения при наведении.
 
@@ -22,6 +22,9 @@ const BOAR_SPEED_TROT := 3.6
 const BOAR_SPEED_PANIC := 6.9
 
 const SMELL_RANGE := 150.0
+
+const DeerScene := preload("res://assets/models/deer.glb")
+const BoarScene := preload("res://assets/models/boar.glb")
 
 var animal_type := "deer"
 var world: Node = null
@@ -48,34 +51,20 @@ var has_stimulus := false
 var flee_target := Vector3.ZERO
 var wander_target := Vector3.ZERO
 var nav_dirty := true
-var gait_phase := 0.0
-var death_t := 0.0
 var flee_timer := 0.0
-var ear_off := 0.0
-var ear_target := 0.0
-var death_dir := 1.0
 var corpse_timer := 0.0
 var size_k := 1.0
 var antler_tines := 0
-var head_look_yaw := 0.0
-var neck_target_x := 0.0
-var neck_target_y := 0.0
-var neck_target_z := 0.0
-var head_cur := Vector3.ZERO
-var ear_timer := 2.0
 var rng := RandomNumberGenerator.new()
 
-var body_root: Node3D
-var head_unit: Node3D
-var torso_mesh: MeshInstance3D
-var head_mesh: MeshInstance3D
-var leg_pivots: Array = []
+var model_root: Node3D
+var skeleton: Skeleton3D
+var anim: AnimationPlayer
+var anim_clip := ""
 var nav: NavigationAgent3D
 var hitbox_areas: Array = []
+var hitbox_specs: Array = []
 var main_shape: CollisionShape3D
-var fur_mat: ShaderMaterial
-var bone_mat: ShaderMaterial
-var eye_mat: ShaderMaterial
 
 
 func setup(w: Node, p: Node) -> void:
@@ -93,9 +82,7 @@ func _ready() -> void:
 	size_k = rng.randf_range(0.86, 1.22)
 	max_health = 100.0 if animal_type == "deer" else 135.0
 	health = max_health
-	death_dir = 1.0 if rng.randf() > 0.5 else -1.0
 
-	_build_materials()
 	_build_body()
 	_build_collision_and_hitboxes()
 	_build_navigation()
@@ -103,554 +90,50 @@ func _ready() -> void:
 	_pick_wander_target()
 
 
-# ================================================================= материалы
-func _tex_fur() -> ImageTexture:
-	var n := FastNoiseLite.new()
-	n.noise_type = FastNoiseLite.TYPE_SIMPLEX
-	n.seed = rng.randi() % 100000
-	n.frequency = 0.11
-	n.fractal_octaves = 4
-	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
-	for y in 128:
-		for x in 128:
-			var v := n.get_noise_2d(x, y) * 0.5 + 0.5
-			var streak := 0.5 + 0.5 * n.get_noise_2d(float(x) * 2.5, float(y) * 0.3)
-			var g := clampf(v * 0.65 + streak * 0.35, 0.0, 1.0)
-			img.set_pixel(x, y, Color(g, g, g, 1.0))
-	return ImageTexture.create_from_image(img)
-
-
-func _build_materials() -> void:
-	var fur_tex := _tex_fur()
-	fur_mat = ShaderMaterial.new()
-	var fsh := Shader.new()
-	fsh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx, diffuse_burley;
-uniform sampler2D fur_tex : source_color, repeat_enable;
-uniform vec3 tint_back : source_color = vec3(0.35, 0.24, 0.15);
-uniform vec3 tint_belly : source_color = vec3(0.63, 0.52, 0.38);
-uniform float fur_scale = 0.85;
-varying vec3 wpos;
-varying vec3 wnormal;
-void vertex() {
-	wpos = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
-	wnormal = normalize((MODEL_MATRIX * vec4(NORMAL, 0.0)).xyz);
-}
-void fragment() {
-	float n1 = texture(fur_tex, wpos.xz * fur_scale).r;
-	float n2 = texture(fur_tex, wpos.zy * fur_scale).r;
-	float n = (n1 + n2) * 0.5;
-	float up = smoothstep(-0.25, 0.7, wnormal.y);
-	vec3 coat = mix(tint_belly, tint_back, up);
-	coat *= (0.78 + 0.44 * n);
-	coat *= COLOR.rgb;
-	ALBEDO = coat;
-	ROUGHNESS = 0.93;
-	SPECULAR = 0.22;
-}
-"""
-	fur_mat.shader = fsh
-	fur_mat.set_shader_parameter("fur_tex", fur_tex)
-	if animal_type == "deer":
-		fur_mat.set_shader_parameter("tint_back", Color(0.35, 0.24, 0.15))
-		fur_mat.set_shader_parameter("tint_belly", Color(0.66, 0.55, 0.4))
-	else:
-		fur_mat.set_shader_parameter("tint_back", Color(0.17, 0.14, 0.12))
-		fur_mat.set_shader_parameter("tint_belly", Color(0.27, 0.23, 0.2))
-		fur_mat.set_shader_parameter("fur_scale", 1.35)
-
-	bone_mat = ShaderMaterial.new()
-	var bsh := Shader.new()
-	bsh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx, diffuse_burley;
-uniform sampler2D ridge_tex : source_color, repeat_enable;
-uniform vec4 tint : source_color = vec4(0.82, 0.78, 0.68, 1.0);
-void fragment() {
-	float r = texture(ridge_tex, UV * vec2(3.0, 9.0)).r;
-	ALBEDO = tint.rgb * (0.72 + r * 0.5);
-	ROUGHNESS = 0.52;
-	SPECULAR = 0.45;
-}
-"""
-	bone_mat.shader = bsh
-	bone_mat.set_shader_parameter("ridge_tex", fur_tex)
-	bone_mat.set_shader_parameter("tint", Color(0.84, 0.8, 0.7, 1) if animal_type == "deer" else Color(0.9, 0.88, 0.8, 1))
-
-	eye_mat = ShaderMaterial.new()
-	var esh := Shader.new()
-	esh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx;
-void fragment() {
-	ALBEDO = vec3(0.035, 0.028, 0.026);
-	METALLIC = 0.25;
-	ROUGHNESS = 0.07;
-	SPECULAR = 1.0;
-}
-"""
-	eye_mat.shader = esh
-
-
-# ================================================================= построение тела
-func _tube(st: SurfaceTool, p0: Vector3, p1: Vector3, r0: float, r1: float, segs: int, radial: int, col: Color) -> void:
-	var axis := p1 - p0
-	if axis.length_squared() < 1e-8:
-		return
-	axis = axis.normalized()
-	var up := Vector3.UP if absf(axis.y) < 0.95 else Vector3.RIGHT
-	var side := axis.cross(up).normalized()
-	var up2 := side.cross(axis).normalized()
-	for i in segs + 1:
-		var t := float(i) / float(segs)
-		var c := p0.lerp(p1, t)
-		var rr := lerpf(r0, r1, t)
-		for j in radial + 1:
-			var a := TAU * float(j) / float(radial)
-			var off := (side * cos(a) + up2 * sin(a)) * rr
-			st.set_color(col)
-			st.set_uv(Vector2(float(j) / float(radial), t))
-			st.add_vertex(c + off)
-	for i in segs:
-		for j in radial:
-			var row := radial + 1
-			var a0 := i * row + j
-			var a1 := i * row + j + 1
-			var b0 := (i + 1) * row + j
-			var b1 := (i + 1) * row + j + 1
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-
-
-func _loft(st: SurfaceTool, rings: Array, radial: int) -> void:
-	var count := rings.size()
-	if count < 2:
-		return
-	for i in count:
-		var ring: Dictionary = rings[i]
-		var c: Vector3 = ring["c"]
-		var ax: Vector3 = (ring["ax"] as Vector3).normalized()
-		var up := Vector3.UP if absf(ax.y) < 0.95 else Vector3.RIGHT
-		var side := ax.cross(up).normalized()
-		var up2 := side.cross(ax).normalized()
-		var rx: float = ring["rx"]
-		var ry: float = ring.get("ry", rx)
-		var col: Color = ring.get("col", Color.WHITE)
-		for j in radial + 1:
-			var a := TAU * float(j) / float(radial)
-			var off := side * cos(a) * rx + up2 * sin(a) * ry
-			st.set_color(col)
-			st.set_uv(Vector2(float(j) / float(radial), float(i) / float(maxi(count - 1, 1))))
-			st.add_vertex(c + off)
-	for i in count - 1:
-		for j in radial:
-			var row := radial + 1
-			var a0 := i * row + j
-			var a1 := i * row + j + 1
-			var b0 := (i + 1) * row + j
-			var b1 := (i + 1) * row + j + 1
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-
-
-func _sphere(st: SurfaceTool, center: Vector3, r: float, segs: int, col: Color) -> void:
-	var tmp := SurfaceTool.new()
-	tmp.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var start := 0
-	for i in segs + 1:
-		var phi := PI * float(i) / float(segs)
-		var y := cos(phi) * r
-		var rr := sin(phi) * r
-		for j in segs + 1:
-			var th := TAU * float(j) / float(segs)
-			var p := center + Vector3(cos(th) * rr, y, sin(th) * rr)
-			tmp.set_color(col)
-			tmp.set_uv(Vector2(float(j) / float(segs), float(i) / float(segs)))
-			tmp.add_vertex(p)
-	for i in segs:
-		for j in segs:
-			var row := segs + 1
-			var a0 := start + i * row + j
-			var a1 := start + i * row + j + 1
-			var b0 := start + (i + 1) * row + j
-			var b1 := start + (i + 1) * row + j + 1
-			tmp.add_index(a0)
-			tmp.add_index(b0)
-			tmp.add_index(a1)
-			tmp.add_index(a1)
-			tmp.add_index(b0)
-			tmp.add_index(b1)
-	var sm := tmp.commit()
-	st.append_from(sm, 0, Transform3D.IDENTITY)
-
-func _disc(st: SurfaceTool, center: Vector3, r: float, normal: Vector3, col: Color) -> void:
-	var n := normal.normalized()
-	var up := Vector3.UP if absf(n.y) < 0.95 else Vector3.RIGHT
-	var side := n.cross(up).normalized()
-	var up2 := side.cross(n).normalized()
-	var tmp := SurfaceTool.new()
-	tmp.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var start := 0
-	tmp.set_color(col)
-	tmp.set_uv(Vector2(0.5, 0.5))
-	tmp.add_vertex(center)
-	var segs := 16
-	for j in segs + 1:
-		var a := TAU * float(j) / float(segs)
-		var p := center + (side * cos(a) + up2 * sin(a)) * r
-		tmp.set_color(col)
-		tmp.set_uv(Vector2(cos(a) * 0.5 + 0.5, sin(a) * 0.5 + 0.5))
-		tmp.add_vertex(p)
-	for j in segs:
-		tmp.add_index(start)
-		tmp.add_index(start + 1 + j)
-		tmp.add_index(start + 2 + j)
-	var dm := tmp.commit()
-	st.append_from(dm, 0, Transform3D.IDENTITY)
-
-func _card(st: SurfaceTool, center: Vector3, right: Vector3, up: Vector3, col: Color) -> void:
-	var r0 := center - right * 0.5 - up * 0.5
-	var r1 := center + right * 0.5 - up * 0.5
-	var r2 := center + right * 0.5 + up * 0.5
-	var r3 := center - right * 0.5 + up * 0.5
-	st.set_color(col)
-	st.set_uv(Vector2(0, 0))
-	st.add_vertex(r0)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 0))
-	st.add_vertex(r1)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 1))
-	st.add_vertex(r2)
-	st.set_color(col)
-	st.set_uv(Vector2(0, 0))
-	st.add_vertex(r0)
-	st.set_color(col)
-	st.set_uv(Vector2(1, 1))
-	st.add_vertex(r2)
-	st.set_color(col)
-	st.set_uv(Vector2(0, 1))
-	st.add_vertex(r3)
-
-
-func _merge(parts: Array, materials: Array) -> ArrayMesh:
-	var out := ArrayMesh.new()
-	for i in parts.size():
-		var src: ArrayMesh = parts[i]
-		if src == null or src.get_surface_count() == 0:
-			continue
-		var arrays := src.surface_get_arrays(0)
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		out.surface_set_material(out.get_surface_count() - 1, materials[i])
-	return out
-
-
+# ================================================================= модель
 func _build_body() -> void:
-	body_root = Node3D.new()
-	body_root.name = "Body"
-	add_child(body_root)
-
-	if animal_type == "deer":
-		_build_deer()
+	var scene: PackedScene = DeerScene if animal_type == "deer" else BoarScene
+	var inst: Node = scene.instantiate()
+	model_root = Node3D.new()
+	model_root.name = "Model"
+	add_child(model_root)
+	inst.name = "Skin"
+	model_root.add_child(inst)
+	model_root.scale = Vector3(size_k, size_k, size_k)
+	skeleton = _find_skeleton(inst)
+	anim = _find_anim(inst)
+	if skeleton == null:
+		push_error("%s.glb: Skeleton3D не найден" % animal_type)
+	if anim == null:
+		push_error("%s.glb: AnimationPlayer не найден" % animal_type)
 	else:
-		_build_boar()
-
-	for i in 4:
-		var pivot: Node3D = leg_pivots[i]
-		var lm := MeshInstance3D.new()
-		lm.name = "LegMesh"
-		var st := SurfaceTool.new()
-		st.begin(Mesh.PRIMITIVE_TRIANGLES)
-		if animal_type == "deer":
-			_deer_leg_geometry(st, i)
-		else:
-			_boar_leg_geometry(st, i)
-		st.generate_normals()
-		var mesh := st.commit()
-		mesh.surface_set_material(0, fur_mat)
-		lm.mesh = mesh
-		lm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-		pivot.add_child(lm)
-	body_root.scale = Vector3(size_k, size_k, size_k)
+		for cname in ["Idle", "Walk", "Run", "Graze"]:
+			if anim.has_animation(cname):
+				anim.get_animation(cname).loop_mode = Animation.LOOP_LINEAR
+		if anim.has_animation("Death"):
+			anim.get_animation("Death").loop_mode = Animation.LOOP_NONE
+		anim.play("Idle")
+		anim_clip = "Idle"
 
 
-func _deer_leg_geometry(st: SurfaceTool, idx: int) -> void:
-	var front := idx < 2
-	var col := Color(1, 1, 1, 1)
-	var hoof := Color(0.14, 0.12, 0.1, 1)
-	if front:
-		_tube(st, Vector3(0, 0, 0), Vector3(0, -0.38, 0.02), 0.075, 0.048, 5, 9, col)
-		_sphere(st, Vector3(0, -0.38, 0.02), 0.05, 8, col)
-		_tube(st, Vector3(0, -0.38, 0.02), Vector3(0, -0.78, 0.0), 0.045, 0.032, 5, 9, col)
-		_sphere(st, Vector3(0, -0.78, 0.0), 0.034, 7, col)
-		_tube(st, Vector3(0, -0.78, 0.0), Vector3(0, -0.93, 0.012), 0.03, 0.027, 3, 8, col)
-		_tube(st, Vector3(0, -0.93, 0.012), Vector3(0, -0.995, 0.022), 0.036, 0.032, 2, 8, hoof)
-	else:
-		_tube(st, Vector3(0, 0, 0), Vector3(0, -0.42, -0.05), 0.1, 0.055, 5, 9, col)
-		_sphere(st, Vector3(0, -0.42, -0.05), 0.056, 8, col)
-		_tube(st, Vector3(0, -0.42, -0.05), Vector3(0, -0.79, 0.035), 0.05, 0.034, 5, 9, col)
-		_sphere(st, Vector3(0, -0.79, 0.035), 0.036, 7, col)
-		_tube(st, Vector3(0, -0.79, 0.035), Vector3(0, -0.93, 0.015), 0.03, 0.027, 3, 8, col)
-		_tube(st, Vector3(0, -0.93, 0.015), Vector3(0, -0.985, 0.025), 0.036, 0.032, 2, 8, hoof)
+func _find_skeleton(n: Node) -> Skeleton3D:
+	if n is Skeleton3D:
+		return n as Skeleton3D
+	for c in n.get_children():
+		var r := _find_skeleton(c)
+		if r != null:
+			return r
+	return null
 
 
-func _boar_leg_geometry(st: SurfaceTool, idx: int) -> void:
-	var col := Color(1, 1, 1, 1)
-	var hoof := Color(0.12, 0.1, 0.09, 1)
-	var front := idx < 2
-	if front:
-		_tube(st, Vector3(0, 0, 0), Vector3(0, -0.28, 0.01), 0.085, 0.05, 4, 9, col)
-		_sphere(st, Vector3(0, -0.28, 0.01), 0.052, 8, col)
-		_tube(st, Vector3(0, -0.28, 0.01), Vector3(0, -0.55, 0.015), 0.046, 0.033, 4, 9, col)
-		_tube(st, Vector3(0, -0.55, 0.015), Vector3(0, -0.6, 0.03), 0.033, 0.038, 2, 8, hoof)
-	else:
-		_tube(st, Vector3(0, 0, 0), Vector3(0, -0.3, -0.03), 0.1, 0.055, 4, 9, col)
-		_sphere(st, Vector3(0, -0.3, -0.03), 0.055, 8, col)
-		_tube(st, Vector3(0, -0.3, -0.03), Vector3(0, -0.56, 0.03), 0.05, 0.034, 4, 9, col)
-		_tube(st, Vector3(0, -0.56, 0.03), Vector3(0, -0.61, 0.035), 0.034, 0.038, 2, 8, hoof)
-
-
-func _build_deer() -> void:
-	antler_tines = 8 + rng.randi_range(0, 4)
-	var fur := Color(1, 1, 1, 1)
-	var muzzle := Color(0.42, 0.36, 0.33, 1)
-	var bone := Color(1, 1, 1, 1)
-
-	var st_fur := SurfaceTool.new()
-	st_fur.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# торс
-	var cz := [0.84, 0.7, 0.54, 0.37, 0.19, 0.0, -0.19, -0.37, -0.5, -0.58, -0.63]
-	var cy := [1.06, 1.04, 1.02, 1.0, 0.99, 0.99, 1.0, 1.02, 1.05, 1.08, 1.1]
-	var rx := [0.22, 0.28, 0.31, 0.32, 0.33, 0.34, 0.35, 0.35, 0.33, 0.28, 0.22]
-	var ry := [0.26, 0.32, 0.36, 0.38, 0.4, 0.42, 0.43, 0.43, 0.4, 0.33, 0.24]
-	var rings: Array = []
-	for i in cz.size():
-		rings.append({
-			"c": Vector3(0, cy[i], cz[i]),
-			"ax": Vector3(0, 0, -1),
-			"rx": rx[i], "ry": ry[i], "col": fur,
-		})
-	_loft(st_fur, rings, 14)
-	# хвост
-	_tube(st_fur, Vector3(0, 1.24, 0.8), Vector3(0, 1.44, 0.93), 0.05, 0.018, 3, 8, Color(0.88, 0.85, 0.8, 1))
-	st_fur.generate_normals()
-	var torso_fur := st_fur.commit()
-
-	torso_mesh = MeshInstance3D.new()
-	torso_mesh.name = "Torso"
-	torso_mesh.mesh = _merge([torso_fur], [fur_mat])
-	torso_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	body_root.add_child(torso_mesh)
-
-	# голова на шее (пивот у основания шеи)
-	var pivot := Vector3(0, 1.12, -0.5)
-	head_unit = Node3D.new()
-	head_unit.name = "HeadUnit"
-	head_unit.position = pivot
-	body_root.add_child(head_unit)
-
-	var hf := SurfaceTool.new()
-	hf.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var off := -pivot
-	# шея
-	var ncz := [-0.52, -0.6, -0.68, -0.76, -0.85, -0.95]
-	var ncy := [1.14, 1.22, 1.3, 1.38, 1.47, 1.55]
-	var nrx := [0.155, 0.15, 0.142, 0.133, 0.124, 0.116]
-	var nry := [0.19, 0.182, 0.168, 0.154, 0.142, 0.132]
-	var nrings: Array = []
-	for i in ncz.size():
-		nrings.append({
-			"c": Vector3(0, ncy[i], ncz[i]) + off,
-			"ax": Vector3(0, 0.42, -1).normalized(),
-			"rx": nrx[i], "ry": nry[i], "col": fur,
-		})
-	_loft(hf, nrings, 12)
-	# череп и морда
-	var hcz := [-0.95, -1.0, -1.06, -1.13, -1.21, -1.3, -1.4]
-	var hcy := [1.56, 1.57, 1.56, 1.54, 1.52, 1.5, 1.48]
-	var hrx := [0.115, 0.12, 0.115, 0.1, 0.085, 0.07, 0.055]
-	var hry := [0.13, 0.135, 0.125, 0.11, 0.095, 0.08, 0.065]
-	var hring: Array = []
-	for i in hcz.size():
-		var col := muzzle if i >= 5 else fur
-		hring.append({
-			"c": Vector3(0, hcy[i], hcz[i]) + off,
-			"ax": Vector3(0, -0.1, -1).normalized(),
-			"rx": hrx[i], "ry": hry[i], "col": col,
-		})
-	_loft(hf, hring, 12)
-	# уши
-	for s in [1.0, -1.0]:
-		_loft(hf, [
-			{"c": Vector3(0.07 * s, 1.66, -0.94) + off, "ax": Vector3(0.5 * s, 0.75, 0.25).normalized(), "rx": 0.05, "ry": 0.02, "col": fur},
-			{"c": Vector3(0.12 * s, 1.76, -0.91) + off, "ax": Vector3(0.5 * s, 0.75, 0.25).normalized(), "rx": 0.038, "ry": 0.015, "col": fur},
-			{"c": Vector3(0.17 * s, 1.85, -0.88) + off, "ax": Vector3(0.5 * s, 0.75, 0.25).normalized(), "rx": 0.01, "ry": 0.005, "col": fur},
-		], 8)
-	hf.generate_normals()
-	var head_fur := hf.commit()
-
-	var hb := SurfaceTool.new()
-	hb.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# рога
-	for s in [1.0, -1.0]:
-		var p0 := Vector3(0.05 * s, 1.7, -1.0) + off
-		var p1 := Vector3(0.11 * s, 1.9, -0.95) + off
-		var p2 := Vector3(0.16 * s, 2.1, -0.84) + off
-		var p3 := Vector3(0.2 * s, 2.28, -0.7) + off
-		_tube(hb, p0, p1, 0.032, 0.026, 4, 8, bone)
-		_tube(hb, p1, p2, 0.026, 0.02, 4, 8, bone)
-		_tube(hb, p2, p3, 0.02, 0.008, 4, 8, bone)
-		_tube(hb, p0 + Vector3(0.04 * s, 0.12, -0.02), Vector3(0.14 * s, 1.98, -1.2) + off, 0.017, 0.005, 3, 7, bone)
-		_tube(hb, p1, Vector3(0.26 * s, 2.08, -1.14) + off, 0.016, 0.005, 3, 7, bone)
-		_tube(hb, p2, Vector3(0.31 * s, 2.26, -1.02) + off, 0.014, 0.005, 3, 7, bone)
-		_tube(hb, p3, Vector3(0.27 * s, 2.44, -0.6) + off, 0.008, 0.003, 3, 6, bone)
-		_tube(hb, p2, Vector3(0.2 * s, 2.34, -0.52) + off, 0.012, 0.004, 3, 6, bone)
-	hb.generate_normals()
-	var head_bone := hb.commit()
-
-	var he := SurfaceTool.new()
-	he.begin(Mesh.PRIMITIVE_TRIANGLES)
-	_sphere(he, Vector3(0.088, 1.6, -1.1) + off, 0.03, 8, Color.WHITE)
-	_sphere(he, Vector3(-0.088, 1.6, -1.1) + off, 0.03, 8, Color.WHITE)
-	he.generate_normals()
-	var head_eye := he.commit()
-
-	head_mesh = MeshInstance3D.new()
-	head_mesh.name = "HeadMesh"
-	head_mesh.mesh = _merge([head_fur, head_bone, head_eye], [fur_mat, bone_mat, eye_mat])
-	head_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	head_unit.add_child(head_mesh)
-
-	# ноги: FL, FR, RL, RR
-	var hips := [
-		Vector3(0.19, 1.0, -0.42), Vector3(-0.19, 1.0, -0.42),
-		Vector3(0.2, 0.98, 0.58), Vector3(-0.2, 0.98, 0.58),
-	]
-	_make_legs(hips)
-
-
-func _build_boar() -> void:
-	var fur := Color(1, 1, 1, 1)
-	var bone := Color(1, 1, 1, 1)
-	var st_fur := SurfaceTool.new()
-	st_fur.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var cz := [0.68, 0.56, 0.42, 0.27, 0.1, -0.08, -0.26, -0.4, -0.5, -0.56, -0.6]
-	var cy := [0.64, 0.63, 0.63, 0.64, 0.66, 0.68, 0.7, 0.71, 0.7, 0.67, 0.64]
-	var rx := [0.24, 0.3, 0.34, 0.37, 0.39, 0.4, 0.4, 0.38, 0.33, 0.26, 0.2]
-	var ry := [0.26, 0.3, 0.33, 0.35, 0.36, 0.37, 0.37, 0.35, 0.3, 0.24, 0.19]
-	var rings: Array = []
-	for i in cz.size():
-		rings.append({
-			"c": Vector3(0, cy[i], cz[i]),
-			"ax": Vector3(0, 0, -1),
-			"rx": rx[i], "ry": ry[i], "col": fur,
-		})
-	_loft(st_fur, rings, 14)
-	# щетина вдоль хребта (перекрёстные карточки)
-	var bristle := Color(0.16, 0.13, 0.11, 1)
-	for i in 18:
-		var t := float(i) / 17.0
-		var z := lerpf(0.5, -0.45, t)
-		var y := lerpf(0.92, 0.98, sin(t * PI)) + 0.04
-		var h := lerpf(0.1, 0.17, sin(t * PI)) + 0.05
-		_card(st_fur, Vector3(0, y, z), Vector3(0, 0, 0.1), Vector3(0, h, 0), bristle)
-		_card(st_fur, Vector3(0, y, z), Vector3(0.075, 0, 0), Vector3(0, h * 0.8, 0), bristle)
-	# хвост
-	_tube(st_fur, Vector3(0, 0.7, 0.66), Vector3(0.03, 0.78, 0.78), 0.03, 0.012, 3, 7, fur)
-	st_fur.generate_normals()
-	var torso_fur := st_fur.commit()
-
-	torso_mesh = MeshInstance3D.new()
-	torso_mesh.name = "Torso"
-	torso_mesh.mesh = _merge([torso_fur], [fur_mat])
-	torso_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	body_root.add_child(torso_mesh)
-
-	var pivot := Vector3(0, 0.66, -0.5)
-	head_unit = Node3D.new()
-	head_unit.name = "HeadUnit"
-	head_unit.position = pivot
-	body_root.add_child(head_unit)
-	var off := -pivot
-
-	var hf := SurfaceTool.new()
-	hf.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# короткая мощная шея + голова
-	var hcz := [-0.5, -0.56, -0.62, -0.68, -0.74, -0.8, -0.86, -0.9]
-	var hcy := [0.68, 0.68, 0.67, 0.65, 0.63, 0.61, 0.6, 0.59]
-	var hrx := [0.21, 0.2, 0.2, 0.19, 0.17, 0.14, 0.11, 0.095]
-	var hry := [0.21, 0.2, 0.2, 0.18, 0.16, 0.14, 0.12, 0.105]
-	var hring: Array = []
-	for i in hcz.size():
-		var col := Color(0.5, 0.45, 0.42, 1) if i >= 6 else fur
-		hring.append({
-			"c": Vector3(0, hcy[i], hcz[i]) + off,
-			"ax": Vector3(0, -0.15, -1).normalized(),
-			"rx": hrx[i], "ry": hry[i], "col": col,
-		})
-	_loft(hf, hring, 12)
-	# пятачок
-	_disc(hf, Vector3(0, 0.585, -0.905) + off, 0.068, Vector3(0, -0.1, -1).normalized(), Color(0.3, 0.25, 0.24, 1))
-	# уши
-	for s in [1.0, -1.0]:
-		_loft(hf, [
-			{"c": Vector3(0.1 * s, 0.8, -0.6) + off, "ax": Vector3(0.55 * s, 0.8, 0.2).normalized(), "rx": 0.05, "ry": 0.02, "col": fur},
-			{"c": Vector3(0.14 * s, 0.88, -0.57) + off, "ax": Vector3(0.55 * s, 0.8, 0.2).normalized(), "rx": 0.035, "ry": 0.014, "col": fur},
-			{"c": Vector3(0.17 * s, 0.95, -0.55) + off, "ax": Vector3(0.55 * s, 0.8, 0.2).normalized(), "rx": 0.008, "ry": 0.004, "col": fur},
-		], 8)
-	hf.generate_normals()
-	var head_fur := hf.commit()
-
-	var hb := SurfaceTool.new()
-	hb.begin(Mesh.PRIMITIVE_TRIANGLES)
-	# клыки
-	for s in [1.0, -1.0]:
-		var t0 := Vector3(0.075 * s, 0.54, -0.8) + off
-		var t1 := Vector3(0.1 * s, 0.58, -0.88) + off
-		var t2 := Vector3(0.145 * s, 0.67, -0.92) + off
-		_tube(hb, t0, t1, 0.023, 0.017, 3, 7, bone)
-		_tube(hb, t1, t2, 0.017, 0.005, 4, 7, bone)
-		_tube(hb, Vector3(0.06 * s, 0.55, -0.82) + off, Vector3(0.07 * s, 0.53, -0.86) + off, 0.014, 0.01, 2, 6, bone)
-	hb.generate_normals()
-	var head_bone := hb.commit()
-
-	var he := SurfaceTool.new()
-	he.begin(Mesh.PRIMITIVE_TRIANGLES)
-	_sphere(he, Vector3(0.13, 0.7, -0.72) + off, 0.026, 8, Color.WHITE)
-	_sphere(he, Vector3(-0.13, 0.7, -0.72) + off, 0.026, 8, Color.WHITE)
-	he.generate_normals()
-	var head_eye := he.commit()
-
-	head_mesh = MeshInstance3D.new()
-	head_mesh.name = "HeadMesh"
-	head_mesh.mesh = _merge([head_fur, head_bone, head_eye], [fur_mat, bone_mat, eye_mat])
-	head_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_ON
-	head_unit.add_child(head_mesh)
-
-	var hips := [
-		Vector3(0.17, 0.62, -0.3), Vector3(-0.17, 0.62, -0.3),
-		Vector3(0.18, 0.62, 0.4), Vector3(-0.18, 0.62, 0.4),
-	]
-	_make_legs(hips)
-
-
-func _make_legs(hips: Array) -> void:
-	leg_pivots.clear()
-	for i in 4:
-		var pivot := Node3D.new()
-		pivot.name = "LegPivot%d" % i
-		pivot.position = hips[i]
-		body_root.add_child(pivot)
-		leg_pivots.append(pivot)
+func _find_anim(n: Node) -> AnimationPlayer:
+	if n is AnimationPlayer:
+		return n as AnimationPlayer
+	for c in n.get_children():
+		var r := _find_anim(c)
+		if r != null:
+			return r
+	return null
 
 
 # ================================================================= коллизия и хитбоксы
@@ -660,34 +143,33 @@ func _build_collision_and_hitboxes() -> void:
 	var sh_pos: Vector3
 	var sh_size: Vector3
 	if animal_type == "deer":
-		sh_pos = Vector3(0, 0.78, 0.05)
-		sh_size = Vector3(0.66, 1.48, 1.55)
+		sh_pos = Vector3(0.0, 0.72, -0.35)
+		sh_size = Vector3(0.5, 1.15, 1.55)
 	else:
-		sh_pos = Vector3(0, 0.5, 0.0)
-		sh_size = Vector3(0.72, 1.0, 1.35)
+		sh_pos = Vector3(0.0, 0.45, -0.4)
+		sh_size = Vector3(0.56, 0.78, 1.4)
 	box.size = sh_size
 	main_shape.shape = box
 	main_shape.position = sh_pos
-	body_root.add_child(main_shape)
+	model_root.add_child(main_shape)
 	collision_layer = L_ANIMAL
 	collision_mask = L_WORLD
-
 	var regions: Array
 	if animal_type == "deer":
 		regions = [
-			{"region": "brain", "pos": Vector3(0, 1.6, -1.05), "r": 0.115},
-			{"region": "heart", "pos": Vector3(0.02, 0.97, -0.44), "r": 0.16},
-			{"region": "lungs", "pos": Vector3(0.0, 1.04, -0.3), "r": 0.24},
-			{"region": "lungs", "pos": Vector3(0.0, 1.04, -0.14), "r": 0.24},
-			{"region": "body", "pos": Vector3(0, 1.05, 0.35), "r": 0.0},
+			{"region": "brain", "bone": "head", "off": Vector3(0.0, 0.06, -0.16), "r": 0.13},
+			{"region": "heart", "bone": "spine2", "off": Vector3(0.03, -0.05, -0.13), "r": 0.15},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, -0.17), "r": 0.19},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, 0.01), "r": 0.19},
+			{"region": "body", "bone": "spine1", "off": Vector3(0.0, 0.06, 0.15), "box": Vector3(0.55, 0.7, 0.95)},
 		]
 	else:
 		regions = [
-			{"region": "brain", "pos": Vector3(0, 0.66, -0.64), "r": 0.12},
-			{"region": "heart", "pos": Vector3(0.0, 0.6, -0.36), "r": 0.15},
-			{"region": "lungs", "pos": Vector3(0.1, 0.65, -0.24), "r": 0.21},
-			{"region": "lungs", "pos": Vector3(-0.1, 0.65, -0.24), "r": 0.21},
-			{"region": "body", "pos": Vector3(0, 0.66, 0.25), "r": 0.0},
+			{"region": "brain", "bone": "head", "off": Vector3(0.0, 0.04, -0.15), "r": 0.12},
+			{"region": "heart", "bone": "spine2", "off": Vector3(0.02, -0.04, -0.11), "r": 0.14},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, -0.15), "r": 0.17},
+			{"region": "lungs", "bone": "spine2", "off": Vector3(0.0, 0.03, 0.02), "r": 0.17},
+			{"region": "body", "bone": "spine1", "off": Vector3(0.0, 0.05, 0.1), "box": Vector3(0.6, 0.6, 0.85)},
 		]
 	for reg in regions:
 		var area := Area3D.new()
@@ -697,25 +179,46 @@ func _build_collision_and_hitboxes() -> void:
 		area.monitoring = false
 		area.monitorable = true
 		var cs := CollisionShape3D.new()
-		var r: float = reg["r"]
-		if r > 0.0:
+		if reg.has("r"):
 			var sph := SphereShape3D.new()
-			sph.radius = r
+			sph.radius = reg["r"]
 			cs.shape = sph
-			cs.position = reg["pos"]
 		else:
 			var bx := BoxShape3D.new()
-			if animal_type == "deer":
-				bx.size = Vector3(0.7, 0.78, 1.15)
-				cs.position = Vector3(0, 1.04, 0.32)
-			else:
-				bx.size = Vector3(0.76, 0.72, 1.05)
-				cs.position = Vector3(0, 0.66, 0.24)
+			bx.size = reg["box"]
 			cs.shape = bx
 		area.add_child(cs)
 		area.set_meta("region", reg["region"])
-		body_root.add_child(area)
+		if skeleton != null:
+			skeleton.add_child(area)
+		else:
+			add_child(area)
 		hitbox_areas.append(area)
+		hitbox_specs.append({"area": area, "bone": reg["bone"], "off": reg["off"]})
+	_update_hitboxes()
+
+
+func _update_hitboxes() -> void:
+	if skeleton == null:
+		return
+	for spec in hitbox_specs:
+		var area: Area3D = spec["area"]
+		var idx: int = skeleton.find_bone(spec["bone"])
+		if idx < 0:
+			continue
+		var pose: Transform3D = skeleton.get_bone_global_pose(idx)
+		area.position = pose.origin + spec["off"]
+
+
+func _eye_position() -> Vector3:
+	if skeleton == null:
+		return global_position + Vector3(0.0, 1.2, 0.0)
+	var idx: int = skeleton.find_bone("head")
+	if idx < 0:
+		return global_position + Vector3(0.0, 1.2, 0.0)
+	var pose: Transform3D = skeleton.get_bone_global_pose(idx)
+	var off := Vector3(0.0, 0.1, -0.14) if animal_type == "deer" else Vector3(0.0, 0.04, -0.11)
+	return skeleton.global_transform * (pose.origin + off)
 
 
 func _build_navigation() -> void:
@@ -943,7 +446,6 @@ func _physics_process(delta: float) -> void:
 		velocity.y -= 20.0 * delta
 		move_and_slide()
 		_face_movement(delta)
-		_update_gait(delta)
 		_update_bleeding_tracks(delta)
 	else:
 		velocity = Vector3.ZERO
@@ -1003,82 +505,28 @@ func _face_movement(delta: float) -> void:
 	rotation.y = lerp_angle(rotation.y, target_yaw, 1.0 - exp(-7.0 * delta))
 
 
-func _update_gait(delta: float) -> void:
-	var hspeed := Vector2(velocity.x, velocity.z).length()
-	var norm := clampf(hspeed / _max_speed(), 0.0, 1.0)
-	var cadence := lerpf(3.0, 7.5, norm)
-	gait_phase += cadence * delta
-	var swing := lerpf(0.32, 0.95, norm)
-	if state == State.WOUNDED:
-		swing *= 0.72
-	var offsets := [0.0, PI, PI, 0.0]
-	for i in 4:
-		var pivot: Node3D = leg_pivots[i]
-		var s := swing * sin(gait_phase + offsets[i])
-		if state == State.WOUNDED and i == 0:
-			s *= 0.35
-		pivot.rotation.x = s
-	var bob := absf(sin(gait_phase * 2.0)) * 0.05 * norm
-	var dip := -0.07 if (grazing and state == State.FEED) else 0.0
-	var gather := sin(gait_phase) * 0.1 * norm
-	var k2 := 1.0 - exp(-7.0 * delta)
-	body_root.position.y = lerpf(body_root.position.y, bob + dip, k2)
-	body_root.position.x = lerpf(body_root.position.x, 0.0, k2)
-	body_root.position.z = gather
-	body_root.rotation.x = sin(gait_phase) * 0.06 * norm
-	body_root.rotation.z = (sin(gait_phase) * 0.05 if state == State.WOUNDED else 0.0)
-	_update_head(delta, hspeed)
-
-
-func _update_head(delta: float, hspeed: float) -> void:
-	if head_unit == null:
+func _update_animation(delta: float) -> void:
+	if anim == null:
 		return
-	match state:
-		State.FEED:
-			if grazing:
-				neck_target_x = -0.85
-				neck_target_y = sin(Time.get_ticks_msec() / 1000.0 * 0.7) * 0.12
-				neck_target_z = 0.03
-			else:
-				neck_target_x = -0.05
-				neck_target_y = sin(Time.get_ticks_msec() / 1000.0 * 0.35 + 1.0) * 0.35
-				neck_target_z = 0.0
-		State.WALK:
-			neck_target_x = -0.08
-			neck_target_y = sin(Time.get_ticks_msec() / 1000.0 * 0.5) * 0.2
-			neck_target_z = 0.0
-		State.ALERT:
-			neck_target_x = 0.12
-			neck_target_z = -0.02
-			if has_stimulus and player != null:
-				var to_s := last_stimulus - global_position
-				var fwd := -global_transform.basis.z
-				var ang := atan2(fwd.cross(to_s).y, fwd.dot(to_s))
-				neck_target_y = clampf(ang, -1.0, 1.0)
-			else:
-				neck_target_y = sin(Time.get_ticks_msec() / 1000.0 * 0.9) * 0.5
-		State.PANIC, State.EXHAUST:
-			neck_target_x = -0.18
-			neck_target_y = 0.0
-			neck_target_z = -0.06
-		State.WOUNDED:
-			neck_target_x = -0.3 if hspeed < 1.0 else -0.1
-			neck_target_y = 0.0
-			neck_target_z = 0.0
-		State.DEAD:
-			neck_target_x = 0.35
-			neck_target_y = 0.15
-			neck_target_z = 0.0
-	var k := 1.0 - exp(-6.5 * delta)
-	head_cur.x = lerpf(head_cur.x, neck_target_x, k)
-	head_cur.y = lerpf(head_cur.y, neck_target_y, k)
-	head_cur.z = lerpf(head_cur.z, neck_target_z, k)
-	ear_timer -= delta
-	if ear_timer <= 0.0:
-		ear_timer = rng.randf_range(1.5, 5.0)
-		ear_target = rng.randf_range(-0.07, 0.07)
-	ear_off = lerpf(ear_off, ear_target, 1.0 - exp(-11.0 * delta))
-	head_unit.rotation = head_cur + Vector3(0.0, 0.0, ear_off)
+	var clip := "Idle"
+	var hspeed := Vector2(velocity.x, velocity.z).length()
+	if state == State.DEAD:
+		clip = "Death"
+	elif grazing and (state == State.FEED or state == State.WOUNDED):
+		clip = "Graze"
+	elif hspeed > 5.0 or (state == State.PANIC and hspeed > 3.0):
+		clip = "Run"
+	elif hspeed > 0.4:
+		clip = "Walk"
+	if clip != anim_clip:
+		anim_clip = clip
+		anim.play(clip, 0.18 if clip != "Death" else 0.08)
+	if clip == "Walk":
+		anim.speed_scale = clampf(hspeed / 1.6, 0.55, 1.7)
+	elif clip == "Run":
+		anim.speed_scale = clampf(hspeed / 6.5, 0.6, 1.5)
+	else:
+		anim.speed_scale = 1.0
 
 
 func _update_bleeding_tracks(delta: float) -> void:
@@ -1114,11 +562,7 @@ func _sense(dt: float) -> void:
 	if state == State.DEAD or player == null:
 		return
 	var pp: Vector3 = player.camera.global_position
-	var eye: Vector3
-	if animal_type == "deer":
-		eye = head_unit.global_transform * Vector3(0, 0.48, -0.42)
-	else:
-		eye = head_unit.global_transform * Vector3(0, 0.1, -0.5)
+	var eye := _eye_position()
 	var to_p := pp - eye
 	var d := to_p.length()
 
@@ -1265,15 +709,12 @@ func _die() -> void:
 
 
 func _process(delta: float) -> void:
+	_update_animation(delta)
+	_update_hitboxes()
 	if state == State.DEAD:
-		death_t = minf(1.0, death_t + delta / 1.4)
-		var e := death_t * death_t * (3.0 - 2.0 * death_t)
-		body_root.rotation.z = lerpf(0.0, 1.5 * death_dir, e)
-		body_root.position.y = lerpf(0.0, 0.42, e)
-		body_root.position.x = lerpf(0.0, -0.35 * death_dir, e)
 		corpse_timer += delta
 		if corpse_timer > 85.0:
-			body_root.position.y -= delta * 0.08
+			model_root.position.y -= delta * 0.08
 			if corpse_timer > 100.0:
 				queue_free()
 		return

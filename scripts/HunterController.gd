@@ -10,6 +10,8 @@ signal breath_changed(holding: bool)
 signal stamina_changed(v: float)
 signal pose_changed(pose: String)
 
+const WorldScript := preload("res://scripts/WorldAndNature.gd")
+
 const SPEED_WALK := 2.7
 const SPEED_SPRINT := 5.5
 const SPEED_CROUCH := 1.45
@@ -53,6 +55,8 @@ var noise_spike := 0.0
 var visibility_level := 0.7
 var in_bush := false
 var concealment := 0.0
+var in_grass := false
+var grass_cover := 0.0
 
 var mouse_yaw := 0.0
 var cam_pitch := -0.05
@@ -299,6 +303,8 @@ func _update_noise_visibility(delta: float) -> void:
 			in_bush = concealment > 0.12
 			if in_bush and not was:
 				noise_spike = maxf(noise_spike, 0.1)
+		in_grass = WorldScript.is_in_grass(global_position)
+		grass_cover = WorldScript.grass_cover(global_position)
 	var hspeed := Vector2(velocity.x, velocity.z).length()
 	var spd01 := clampf(hspeed / SPEED_SPRINT, 0.0, 1.0)
 	var pose_f := 1.0
@@ -330,9 +336,22 @@ func _update_noise_visibility(delta: float) -> void:
 	if aiming:
 		vis_base += 0.06
 	var vis_target := vis_base * (1.0 - concealment * 0.82)
+	vis_target *= 1.0 - grass_cover * 0.45
 	if in_bush:
 		vis_target *= 0.55
-	visibility_level = lerpf(visibility_level, clampf(vis_target, 0.05, 1.0), 1.0 - exp(-4.0 * delta))
+	if prone and in_grass:
+		vis_target = minf(vis_target, 0.02)
+	visibility_level = lerpf(visibility_level, clampf(vis_target, 0.015, 1.0), 1.0 - exp(-4.0 * delta))
+	if world != null and world.has_method("set_grass_flatten"):
+		var flat_r := 0.75
+		var flat_s := 0.7
+		if prone:
+			flat_r = 1.7
+			flat_s = 1.0
+		elif crouched:
+			flat_r = 0.95
+			flat_s = 0.85
+		world.set_grass_flatten(global_position, flat_r, flat_s)
 
 
 func _update_recoil(delta: float) -> void:

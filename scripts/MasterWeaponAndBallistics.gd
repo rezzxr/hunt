@@ -9,6 +9,7 @@ signal fired(pos: Vector3, dir: Vector3, loudness: float)
 signal sfx(kind: String)
 
 const BulletScript := preload("res://scripts/Bullet3D.gd")
+const RifleScene := preload("res://assets/models/rifle.glb")
 
 const BASE_FOV := 76.0
 const SCOPE_FOV := 13.0
@@ -29,10 +30,7 @@ var flash_light: OmniLight3D
 var flash_particles: GPUParticles3D
 var scope_overlay: MeshInstance3D
 var overlay_mat: ShaderMaterial
-var casing_mesh: ArrayMesh
-var casing_mat: ShaderMaterial
-var steel_mat: ShaderMaterial
-var wood_mat: ShaderMaterial
+var casing_mesh: Mesh
 
 var fire_held := false
 var aim_held := false
@@ -70,12 +68,9 @@ func _ready() -> void:
 	camera = get_parent() as Camera3D
 	if camera != null:
 		camera.fov = BASE_FOV
-	_build_materials()
 	_build_viewmodel()
-	_build_bolt()
 	_build_muzzle_fx()
 	_build_scope_overlay()
-	_build_casing()
 
 
 func _unhandled_input(event: InputEvent) -> void:
@@ -275,413 +270,47 @@ func _update_overlay(delta: float) -> void:
 	scope_overlay.position = Vector3(0.0, 0.0, -0.1)
 
 
-# ================================================================= материалы
-func _pbr(cfg: Dictionary) -> ShaderMaterial:
-	var m := ShaderMaterial.new()
-	var sh := Shader.new()
-	sh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx, diffuse_burley;
-uniform vec4 albedo : source_color = vec4(1.0);
-uniform float metallic : hint_range(0.0, 1.0) = 0.0;
-uniform float roughness : hint_range(0.0, 1.0) = 0.8;
-uniform sampler2D detail_tex : source_color, repeat_enable;
-uniform vec2 detail_scale = vec2(1.0);
-uniform float detail_amount : hint_range(0.0, 1.0) = 0.0;
-void fragment() {
-	vec3 base = albedo.rgb;
-	if (detail_amount > 0.0) {
-		vec3 d = texture(detail_tex, UV * detail_scale).rgb;
-		base = mix(base, base * (0.5 + d), detail_amount);
-	}
-	ALBEDO = base;
-	METALLIC = metallic;
-	ROUGHNESS = roughness;
-	SPECULAR = 0.5;
-}
-"""
-	m.shader = sh
-	m.set_shader_parameter("albedo", cfg.get("albedo", Color.WHITE))
-	m.set_shader_parameter("metallic", cfg.get("metallic", 0.0))
-	m.set_shader_parameter("roughness", cfg.get("roughness", 0.8))
-	m.set_shader_parameter("detail_tex", cfg.get("detail", _tex_flat(Color(0.5, 0.5, 0.5))))
-	m.set_shader_parameter("detail_scale", cfg.get("detail_scale", Vector2(1, 1)))
-	m.set_shader_parameter("detail_amount", cfg.get("detail_amount", 0.0))
-	return m
-
-
-func _tex_flat(c: Color) -> ImageTexture:
-	var img := Image.create(4, 4, false, Image.FORMAT_RGBA8)
-	img.fill(c)
-	return ImageTexture.create_from_image(img)
-
-
-func _tex_scratches() -> ImageTexture:
-	var n := FastNoiseLite.new()
-	n.noise_type = FastNoiseLite.TYPE_PERLIN
-	n.seed = 808
-	n.frequency = 0.09
-	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
-	for y in 128:
-		for x in 128:
-			var v := n.get_noise_2d(float(x) * 0.35, float(y) * 4.0) * 0.5 + 0.5
-			var streak := 0.5
-			if v > 0.72:
-				streak = 0.95
-			elif v > 0.62:
-				streak = 0.68
-			var g := streak * (0.85 + 0.3 * (n.get_noise_2d(x * 1.5, y * 1.5) * 0.5 + 0.5))
-			img.set_pixel(x, y, Color(clampf(g, 0, 1), clampf(g, 0, 1), clampf(g * 1.02, 0, 1), 1.0))
-	return ImageTexture.create_from_image(img)
-
-
-func _tex_wood() -> ImageTexture:
-	var n := FastNoiseLite.new()
-	n.noise_type = FastNoiseLite.TYPE_SIMPLEX
-	n.seed = 424
-	n.frequency = 0.05
-	n.fractal_octaves = 4
-	var img := Image.create(128, 128, false, Image.FORMAT_RGBA8)
-	for y in 128:
-		for x in 128:
-			var warp := n.get_noise_2d(x, y) * 6.0
-			var ring := 0.5 + 0.5 * sin(float(y) * 0.55 + warp + sin(float(x) * 0.08) * 2.0)
-			var grain := n.get_noise_2d(float(x) * 0.4, float(y) * 3.0) * 0.5 + 0.5
-			var g := 0.35 + ring * 0.45 + grain * 0.2
-			img.set_pixel(x, y, Color(clampf(g, 0, 1), clampf(g * 0.82, 0, 1), clampf(g * 0.6, 0, 1), 1.0))
-	return ImageTexture.create_from_image(img)
-
-
-func _build_materials() -> void:
-	steel_mat = _pbr({
-		"albedo": Color(0.13, 0.14, 0.16),
-		"metallic": 0.96,
-		"roughness": 0.36,
-		"detail": _tex_scratches(),
-		"detail_amount": 0.55,
-		"detail_scale": Vector2(3.0, 1.4),
-	})
-	wood_mat = _pbr({
-		"albedo": Color(0.36, 0.19, 0.09),
-		"metallic": 0.0,
-		"roughness": 0.34,
-		"detail": _tex_wood(),
-		"detail_amount": 0.8,
-		"detail_scale": Vector2(2.2, 0.7),
-	})
-
-
-# ================================================================= геометрия
-func _tube(st: SurfaceTool, p0: Vector3, p1: Vector3, r0: float, r1: float, segs: int, radial: int, col: Color) -> void:
-	var axis := p1 - p0
-	if axis.length_squared() < 1e-8:
-		return
-	axis = axis.normalized()
-	var up := Vector3.UP if absf(axis.y) < 0.95 else Vector3.RIGHT
-	var side := axis.cross(up).normalized()
-	var up2 := side.cross(axis).normalized()
-	for i in segs + 1:
-		var t := float(i) / float(segs)
-		var c := p0.lerp(p1, t)
-		var rr := lerpf(r0, r1, t)
-		for j in radial + 1:
-			var a := TAU * float(j) / float(radial)
-			var off := (side * cos(a) + up2 * sin(a)) * rr
-			st.set_color(col)
-			st.set_uv(Vector2(float(j) / float(radial), t))
-			st.add_vertex(c + off)
-	for i in segs:
-		for j in radial:
-			var row := radial + 1
-			var a0 := i * row + j
-			var a1 := i * row + j + 1
-			var b0 := (i + 1) * row + j
-			var b1 := (i + 1) * row + j + 1
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-
-
-func _loft(st: SurfaceTool, rings: Array, radial: int) -> void:
-	var count := rings.size()
-	if count < 2:
-		return
-	for i in count:
-		var ring: Dictionary = rings[i]
-		var c: Vector3 = ring["c"]
-		var ax: Vector3 = (ring["ax"] as Vector3).normalized()
-		var up := Vector3.UP if absf(ax.y) < 0.95 else Vector3.RIGHT
-		var side := ax.cross(up).normalized()
-		var up2 := side.cross(ax).normalized()
-		var rx: float = ring["rx"]
-		var ry: float = ring.get("ry", rx)
-		var col: Color = ring.get("col", Color.WHITE)
-		for j in radial + 1:
-			var a := TAU * float(j) / float(radial)
-			var chamfer := 1.0
-			var ca := absf(cos(a))
-			var sa := absf(sin(a))
-			if ring.get("oct", false):
-				chamfer = 1.0 / maxf(ca + sa, 0.35) * 0.78
-			var off := (side * cos(a) * rx * chamfer + up2 * sin(a) * ry * chamfer)
-			st.set_color(col)
-			st.set_uv(Vector2(float(j) / float(radial), float(i) / float(count - 1)))
-			st.add_vertex(c + off)
-	for i in count - 1:
-		for j in radial:
-			var row := radial + 1
-			var a0 := i * row + j
-			var a1 := i * row + j + 1
-			var b0 := (i + 1) * row + j
-			var b1 := (i + 1) * row + j + 1
-			st.add_index(a0)
-			st.add_index(a1)
-			st.add_index(b0)
-			st.add_index(b0)
-			st.add_index(a1)
-			st.add_index(b1)
-
-
-func _sphere(st: SurfaceTool, center: Vector3, r: float, segs: int, col: Color) -> void:
-	var rings := segs
-	var tmp := SurfaceTool.new()
-	tmp.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var start := 0
-	for i in rings + 1:
-		var phi := PI * float(i) / float(rings)
-		var y := cos(phi) * r
-		var rr := sin(phi) * r
-		for j in segs + 1:
-			var th := TAU * float(j) / float(segs)
-			var p := center + Vector3(cos(th) * rr, y, sin(th) * rr)
-			tmp.set_color(col)
-			tmp.set_uv(Vector2(float(j) / float(segs), float(i) / float(rings)))
-			tmp.add_vertex(p)
-	for i in rings:
-		for j in segs:
-			var row := segs + 1
-			var a0 := start + i * row + j
-			var a1 := start + i * row + j + 1
-			var b0 := start + (i + 1) * row + j
-			var b1 := start + (i + 1) * row + j + 1
-			tmp.add_index(a0)
-			tmp.add_index(b0)
-			tmp.add_index(a1)
-			tmp.add_index(a1)
-			tmp.add_index(b0)
-			tmp.add_index(b1)
-	var sm := tmp.commit()
-	st.append_from(sm, 0, Transform3D.IDENTITY)
-
-func _disc(st: SurfaceTool, center: Vector3, r: float, normal: Vector3, col: Color) -> void:
-	var n := normal.normalized()
-	var up := Vector3.UP if absf(n.y) < 0.95 else Vector3.RIGHT
-	var side := n.cross(up).normalized()
-	var up2 := side.cross(n).normalized()
-	var tmp := SurfaceTool.new()
-	tmp.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var start := 0
-	tmp.set_color(col)
-	tmp.set_uv(Vector2(0.5, 0.5))
-	tmp.add_vertex(center)
-	for j in segs_of_disc + 1:
-		var a := TAU * float(j) / float(segs_of_disc)
-		var p := center + (side * cos(a) + up2 * sin(a)) * r
-		tmp.set_color(col)
-		tmp.set_uv(Vector2(cos(a) * 0.5 + 0.5, sin(a) * 0.5 + 0.5))
-		tmp.add_vertex(p)
-	for j in segs_of_disc:
-		tmp.add_index(start)
-		tmp.add_index(start + 1 + j)
-		tmp.add_index(start + 2 + j)
-	var dm := tmp.commit()
-	st.append_from(dm, 0, Transform3D.IDENTITY)
-
-
-const segs_of_disc := 20
-
-func _merge(parts: Array, materials: Array) -> ArrayMesh:
-	var out := ArrayMesh.new()
-	for i in parts.size():
-		var src: ArrayMesh = parts[i]
-		if src == null or src.get_surface_count() == 0:
-			continue
-		var arrays := src.surface_get_arrays(0)
-		out.add_surface_from_arrays(Mesh.PRIMITIVE_TRIANGLES, arrays)
-		out.surface_set_material(out.get_surface_count() - 1, materials[i])
-	return out
-
-
 func _build_viewmodel() -> void:
-	var st_steel := SurfaceTool.new()
-	st_steel.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var st_wood := SurfaceTool.new()
-	st_wood.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var st_rubber := SurfaceTool.new()
-	st_rubber.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var st_lens := SurfaceTool.new()
-	st_lens.begin(Mesh.PRIMITIVE_TRIANGLES)
-
-	var steel := Color(1, 1, 1, 1)
-	var wood := Color(1, 1, 1, 1)
-	var rubber := Color(0.75, 0.75, 0.75, 1)
-
-	# ствольная коробка (октаэдр-лофт)
-	_loft(st_steel, [
-		{"c": Vector3(0, 0, 0.11), "ax": Vector3(0, 0, -1), "rx": 0.024, "ry": 0.03, "oct": true, "col": steel},
-		{"c": Vector3(0, 0, 0.04), "ax": Vector3(0, 0, -1), "rx": 0.027, "ry": 0.035, "oct": true, "col": steel},
-		{"c": Vector3(0, 0, -0.08), "ax": Vector3(0, 0, -1), "rx": 0.027, "ry": 0.035, "oct": true, "col": steel},
-		{"c": Vector3(0, 0, -0.17), "ax": Vector3(0, 0, -1), "rx": 0.024, "ry": 0.032, "oct": true, "col": steel},
-	], 8)
-
-	# ствол
-	_tube(st_steel, Vector3(0, 0.004, -0.17), Vector3(0, 0.004, -0.60), 0.0145, 0.0118, 6, 10, steel)
-	# дульный тормоз-компенсатор
-	_tube(st_steel, Vector3(0, 0.004, -0.60), Vector3(0, 0.004, -0.685), 0.0185, 0.0185, 3, 10, steel)
-	_tube(st_steel, Vector3(0, 0.004, -0.685), Vector3(0, 0.004, -0.70), 0.015, 0.013, 1, 10, steel)
-	# кольца на ДТК
-	for i in 3:
-		var z0 := -0.615 - float(i) * 0.022
-		_tube(st_steel, Vector3(0, 0.004, z0), Vector3(0, 0.004, z0 - 0.008), 0.0205, 0.0205, 1, 10, steel)
-
-	# цевьё (орех)
-	_loft(st_wood, [
-		{"c": Vector3(0, -0.004, -0.14), "ax": Vector3(0, 0, -1), "rx": 0.03, "ry": 0.036, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.006, -0.24), "ax": Vector3(0, 0, -1), "rx": 0.032, "ry": 0.04, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.008, -0.36), "ax": Vector3(0, 0, -1), "rx": 0.028, "ry": 0.036, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.01, -0.42), "ax": Vector3(0, 0, -1), "rx": 0.02, "ry": 0.026, "oct": true, "col": wood},
-	], 8)
-
-	# приклад с падением ложа
-	_loft(st_wood, [
-		{"c": Vector3(0, -0.006, 0.10), "ax": Vector3(0, 0, -1), "rx": 0.023, "ry": 0.03, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.02, 0.20), "ax": Vector3(0, 0, -1), "rx": 0.025, "ry": 0.038, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.036, 0.30), "ax": Vector3(0, 0, -1), "rx": 0.028, "ry": 0.05, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.05, 0.40), "ax": Vector3(0, 0, -1), "rx": 0.03, "ry": 0.06, "oct": true, "col": wood},
-		{"c": Vector3(0, -0.056, 0.445), "ax": Vector3(0, 0, -1), "rx": 0.03, "ry": 0.062, "oct": true, "col": wood},
-	], 8)
-	# резиновый затыльник
-	_loft(st_rubber, [
-		{"c": Vector3(0, -0.056, 0.445), "ax": Vector3(0, 0, -1), "rx": 0.031, "ry": 0.063, "oct": true, "col": rubber},
-		{"c": Vector3(0, -0.058, 0.475), "ax": Vector3(0, 0, -1), "rx": 0.033, "ry": 0.066, "oct": true, "col": rubber},
-		{"c": Vector3(0, -0.058, 0.482), "ax": Vector3(0, 0, -1), "rx": 0.028, "ry": 0.06, "oct": true, "col": rubber},
-	], 8)
-
-	# пистолетная рукоять
-	_tube(st_wood, Vector3(0, -0.028, 0.055), Vector3(0, -0.115, 0.115), 0.016, 0.019, 5, 8, wood)
-	_tube(st_wood, Vector3(0, -0.115, 0.115), Vector3(0, -0.135, 0.13), 0.019, 0.014, 1, 8, wood)
-
-	# спусковая скоба (дуга)
-	var prev := Vector3(0, -0.03, -0.005)
-	for i in 7:
-		var t := float(i + 1) / 7.0
-		var ang := lerpf(PI * 1.15, -PI * 0.15, t)
-		var p := Vector3(0, -0.03 + sin(ang) * 0.032, 0.035 + cos(ang) * 0.038)
-		_tube(st_steel, prev, p, 0.0045, 0.0045, 1, 6, steel)
-		prev = p
-	# спусковой крючок
-	_tube(st_steel, Vector3(0, -0.032, 0.03), Vector3(0, -0.052, 0.042), 0.004, 0.003, 2, 6, steel)
-
-	# планка Пикатинни: основа + насечки
-	_loft(st_steel, [
-		{"c": Vector3(0, 0.033, 0.06), "ax": Vector3(0, 0, -1), "rx": 0.014, "ry": 0.006, "oct": true, "col": steel},
-		{"c": Vector3(0, 0.033, -0.15), "ax": Vector3(0, 0, -1), "rx": 0.014, "ry": 0.006, "oct": true, "col": steel},
-	], 4)
-	for i in 9:
-		var z0 := 0.05 - float(i) * 0.023
-		_loft(st_steel, [
-			{"c": Vector3(0, 0.038, z0), "ax": Vector3(0, 0, -1), "rx": 0.015, "ry": 0.004, "oct": true, "col": steel},
-			{"c": Vector3(0, 0.038, z0 - 0.011), "ax": Vector3(0, 0, -1), "rx": 0.015, "ry": 0.004, "oct": true, "col": steel},
-		], 4)
-
-	# оптика: труба, объектив, окуляр, башни, крепления
-	_tube(st_steel, Vector3(0, 0.066, -0.055), Vector3(0, 0.066, -0.33), 0.0185, 0.0185, 4, 12, steel)
-	_tube(st_steel, Vector3(0, 0.066, -0.33), Vector3(0, 0.066, -0.395), 0.0185, 0.027, 3, 12, steel)
-	_tube(st_steel, Vector3(0, 0.066, -0.395), Vector3(0, 0.066, -0.402), 0.027, 0.026, 1, 12, steel)
-	_tube(st_steel, Vector3(0, 0.066, -0.055), Vector3(0, 0.066, 0.0), 0.0185, 0.0235, 2, 12, steel)
-	_tube(st_steel, Vector3(0, 0.066, 0.0), Vector3(0, 0.066, 0.012), 0.0235, 0.022, 1, 12, steel)
-	# башни поправки
-	_tube(st_steel, Vector3(0, 0.082, -0.19), Vector3(0, 0.104, -0.19), 0.011, 0.012, 2, 10, steel)
-	_tube(st_steel, Vector3(0.017, 0.066, -0.19), Vector3(0.04, 0.066, -0.19), 0.011, 0.012, 2, 10, steel)
-	# кольца крепления
-	for z0 in [-0.10, -0.27]:
-		_loft(st_steel, [
-			{"c": Vector3(0, 0.036, z0), "ax": Vector3(0, 0, -1), "rx": 0.02, "ry": 0.016, "oct": true, "col": steel},
-			{"c": Vector3(0, 0.05, z0), "ax": Vector3(0, 0, -1), "rx": 0.02, "ry": 0.02, "oct": true, "col": steel},
-			{"c": Vector3(0, 0.066, z0), "ax": Vector3(0, 0, -1), "rx": 0.021, "ry": 0.021, "oct": true, "col": steel},
-		], 8)
-
-	# линзы (просветлённые)
-	var lens_col := Color(0.2, 0.55, 0.5, 1)
-	_disc(st_lens, Vector3(0, 0.066, -0.403), 0.0245, Vector3(0, 0, -1), lens_col)
-	_disc(st_lens, Vector3(0, 0.066, 0.013), 0.021, Vector3(0, 0, 1), lens_col)
-
-	st_steel.generate_normals()
-	st_wood.generate_normals()
-	st_rubber.generate_normals()
-	st_lens.generate_normals()
-	var parts: Array = [
-		st_steel.commit(), st_wood.commit(), st_rubber.commit(), st_lens.commit(),
-	]
-	var lens_mat := ShaderMaterial.new()
-	var lsh := Shader.new()
-	lsh.code = """
-shader_type spatial;
-render_mode blend_mix, depth_draw_opaque, cull_back, specular_schlick_ggx;
-uniform vec4 tint : source_color = vec4(0.1, 0.3, 0.32, 1.0);
-void fragment() {
-	ALBEDO = tint.rgb;
-	METALLIC = 0.55;
-	ROUGHNESS = 0.05;
-	SPECULAR = 1.0;
-	vec3 v = normalize(VIEW);
-	float fres = pow(1.0 - clamp(dot(v, normalize(NORMAL)), 0.0, 1.0), 2.0);
-	EMISSION = mix(vec3(0.0), vec3(0.08, 0.28, 0.3), fres) * 0.7;
-}
-"""
-	lens_mat.shader = lsh
-	lens_mat.set_shader_parameter("tint", Color(0.1, 0.3, 0.34, 1.0))
-
-	var rubber_mat := _pbr({
-		"albedo": Color(0.05, 0.05, 0.055),
-		"metallic": 0.0,
-		"roughness": 0.95,
-	})
-	var mesh := _merge(parts, [steel_mat, wood_mat, rubber_mat, lens_mat])
-	body_mesh = MeshInstance3D.new()
+	var inst: Node = RifleScene.instantiate()
+	var body := _find_named_mesh(inst, "rifle")
+	var bolt_node := _find_named_mesh(inst, "rifle_bolt")
+	var casing_node := _find_named_mesh(inst, "casing")
+	if body == null or bolt_node == null or casing_node == null:
+		push_error("rifle.glb: узлы rifle / rifle_bolt / casing не найдены")
+		inst.free()
+		return
+	casing_mesh = casing_node.mesh
+	var cparent := casing_node.get_parent()
+	if cparent != null:
+		cparent.remove_child(casing_node)
+	casing_node.free()
+	var host := body.get_parent()
+	if host != null:
+		host.remove_child(body)
+	inst.free()
+	body_mesh = body
 	body_mesh.name = "WeaponBody"
-	body_mesh.mesh = mesh
 	body_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 	add_child(body_mesh)
-
-
-func _build_bolt() -> void:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var col := Color(1, 1, 1, 1)
-	_tube(st, Vector3(0, 0.02, 0.07), Vector3(0, 0.02, -0.13), 0.0155, 0.0155, 3, 10, col)
-	_tube(st, Vector3(0.014, 0.02, 0.03), Vector3(0.05, -0.006, 0.042), 0.006, 0.0065, 2, 7, col)
-	_sphere(st, Vector3(0.056, -0.012, 0.045), 0.0105, 8, col)
-	# боек
-	_tube(st, Vector3(0, 0.02, 0.07), Vector3(0, 0.02, 0.095), 0.006, 0.005, 1, 7, col)
-	st.generate_normals()
-	var mesh := st.commit()
-	var mats := [steel_mat]
-	var final := _merge([mesh], mats)
-	bolt_mesh = MeshInstance3D.new()
+	bolt_mesh = bolt_node
 	bolt_mesh.name = "Bolt"
-	bolt_mesh.mesh = final
 	bolt_mesh.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	add_child(bolt_mesh)
+
+
+func _find_named_mesh(root: Node, want: String) -> MeshInstance3D:
+	if root is MeshInstance3D and String(root.name) == want:
+		return root as MeshInstance3D
+	for c in root.get_children():
+		var f := _find_named_mesh(c, want)
+		if f != null:
+			return f
+	return null
 
 
 func _build_muzzle_fx() -> void:
 	muzzle = Node3D.new()
 	muzzle.name = "Muzzle"
-	muzzle.position = Vector3(0, 0.004, -0.71)
+	muzzle.position = Vector3(0, 0.004, -0.63)
 	add_child(muzzle)
 
 	eject_port = Node3D.new()
@@ -718,7 +347,9 @@ func _build_muzzle_fx() -> void:
 	grad.colors = PackedColorArray([
 		Color(1, 0.9, 0.55, 1), Color(1, 0.55, 0.16, 0.9), Color(0.9, 0.2, 0.03, 0.0),
 	])
-	pm.color_ramp = grad
+	var grad_tex := GradientTexture1D.new()
+	grad_tex.gradient = grad
+	pm.color_ramp = grad_tex
 	flash_particles.process_material = pm
 
 	var st := SurfaceTool.new()
@@ -832,30 +463,6 @@ void fragment() {
 		camera.add_child(scope_overlay)
 	else:
 		add_child(scope_overlay)
-
-
-func _build_casing() -> void:
-	var st := SurfaceTool.new()
-	st.begin(Mesh.PRIMITIVE_TRIANGLES)
-	var brass := Color(1, 1, 1, 1)
-	# гильза: тело, горло, закраина
-	_loft(st, [
-		{"c": Vector3(0, 0, 0), "ax": Vector3(0, 1, 0), "rx": 0.0055, "ry": 0.0055, "col": brass},
-		{"c": Vector3(0, 0.004, 0), "ax": Vector3(0, 1, 0), "rx": 0.0068, "ry": 0.0068, "col": brass},
-		{"c": Vector3(0, 0.008, 0), "ax": Vector3(0, 1, 0), "rx": 0.0058, "ry": 0.0058, "col": brass},
-		{"c": Vector3(0, 0.05, 0), "ax": Vector3(0, 1, 0), "rx": 0.005, "ry": 0.005, "col": brass},
-		{"c": Vector3(0, 0.064, 0), "ax": Vector3(0, 1, 0), "rx": 0.0044, "ry": 0.0044, "col": brass},
-		{"c": Vector3(0, 0.075, 0), "ax": Vector3(0, 1, 0), "rx": 0.0044, "ry": 0.0044, "col": brass},
-	], 10)
-	st.generate_normals()
-	var mesh := st.commit()
-	casing_mat = _pbr({
-		"albedo": Color(0.83, 0.58, 0.24),
-		"metallic": 1.0,
-		"roughness": 0.3,
-	})
-	mesh.surface_set_material(0, casing_mat)
-	casing_mesh = mesh
 
 
 func _eject_casing() -> void:
