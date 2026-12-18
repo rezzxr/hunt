@@ -30,10 +30,10 @@ const BEAR_SPEED_PANIC := 8.2
 const SMELL_RANGE := 150.0
 const BEAR_ROAR_RANGE := 30.0
 
-const DeerScene := preload("res://assets/models/deer.glb")
-const BoarScene := preload("res://assets/models/boar.glb")
-const WolfScene := preload("res://assets/models/wolf.glb")
-const BearScene := preload("res://assets/models/bear.glb")
+const DeerScene := preload("res://assets/models_cc0/deer.glb")
+const BoarScene := preload("res://assets/models_sculpted/boar.glb")
+const WolfScene := preload("res://assets/models_cc0/wolf.glb")
+const BearScene := preload("res://assets/models_cc0/bear.glb")
 
 var animal_type := "deer"
 var world: Node = null
@@ -192,6 +192,9 @@ func _build_body() -> void:
 	add_child(model_root)
 	inst.name = "Skin"
 	model_root.add_child(inst)
+	# авто-масштаб: привести AABB модели к целевой высоте вида
+	var fit := _fit_scale(inst)
+	size_k *= fit
 	model_root.scale = Vector3(size_k, size_k, size_k)
 	skeleton = _find_skeleton(inst)
 	anim = _find_anim(inst)
@@ -202,9 +205,13 @@ func _build_body() -> void:
 	else:
 		clip_walk = _first_clip(["Walk", "Trot"])
 		clip_run = _first_clip(["Run", "Gallop", "Sprint", "Charge"])
-		clip_graze = _first_clip(["Graze"])
-		clip_attack = _first_clip(["Bite", "Swipe"])
-		for cname in ["Idle", clip_walk, clip_run, clip_graze, clip_attack, "Trot", "Sprint",
+		if clip_walk == "":
+			clip_walk = clip_run if clip_run != "" else "Idle"
+		if clip_run == "":
+			clip_run = clip_walk
+		clip_graze = _first_clip(["Graze", "Eating"])
+		clip_attack = _first_clip(["Attack", "Attack_Headbutt", "Attack_Kick", "Bite", "Swipe"])
+		for cname in ["Idle", "Idle_2", clip_walk, clip_run, clip_graze, clip_attack, "Trot", "Sprint",
 				"Charge", "Gallop"]:
 			if cname != "" and anim.has_animation(cname):
 				anim.get_animation(cname).loop_mode = Animation.LOOP_LINEAR
@@ -212,8 +219,11 @@ func _build_body() -> void:
 			anim.get_animation("Death").loop_mode = Animation.LOOP_NONE
 		if clip_attack != "" and anim.has_animation(clip_attack):
 			anim.get_animation(clip_attack).loop_mode = Animation.LOOP_NONE
-		anim.play("Idle")
-		anim_clip = "Idle"
+		var idle_clip := _first_clip(["Idle", "Idle_2", "Armature|Idle"])
+		if idle_clip == "":
+			idle_clip = "Idle"
+		anim.play(idle_clip)
+		anim_clip = idle_clip
 	# срез юбочным краем25м на всех меш-нодах + биомеханика (IK/пружины/рэгдолл)
 	_set_cull_margin(inst, 50.0)
 	_biomech = Node.new()
@@ -243,26 +253,26 @@ func swap_model_set_index(idx: int) -> void:
 		_:
 			match animal_type:
 				"boar":
-					path = "res://assets/models/boar.glb"
+					path = "res://assets/models_sculpted/boar.glb"
 				"wolf":
-					path = "res://assets/models/wolf.glb"
+					path = "res://assets/models_cc0/wolf.glb"
 				"bear":
-					path = "res://assets/models/bear.glb"
+					path = "res://assets/models_cc0/bear.glb"
 				_:
-					path = "res://assets/models/deer.glb"
+					path = "res://assets/models_cc0/deer.glb"
 	if not ResourceLoader.exists(path):
 		if idx == 2:
 			# сколпт ещё не собран — откат на дефолт
 			_model_set_index = 0
 			match animal_type:
 				"boar":
-					path = "res://assets/models/boar.glb"
+					path = "res://assets/models_sculpted/boar.glb"
 				"wolf":
-					path = "res://assets/models/wolf.glb"
+					path = "res://assets/models_cc0/wolf.glb"
 				"bear":
-					path = "res://assets/models/bear.glb"
+					path = "res://assets/models_cc0/bear.glb"
 				_:
-					path = "res://assets/models/deer.glb"
+					path = "res://assets/models_cc0/deer.glb"
 		else:
 			return
 	if not ResourceLoader.exists(path):
@@ -282,9 +292,13 @@ func swap_model_set_index(idx: int) -> void:
 	if anim != null:
 		clip_walk = _first_clip(["Walk", "Trot"])
 		clip_run = _first_clip(["Run", "Gallop", "Sprint", "Charge"])
-		clip_graze = _first_clip(["Graze"])
-		clip_attack = _first_clip(["Bite", "Swipe"])
-		for cname in [IdleName(), clip_walk, clip_run, clip_graze, clip_attack]:
+		if clip_walk == "":
+			clip_walk = clip_run if clip_run != "" else "Idle"
+		if clip_run == "":
+			clip_run = clip_walk
+		clip_graze = _first_clip(["Graze", "Eating"])
+		clip_attack = _first_clip(["Attack", "Attack_Headbutt", "Attack_Kick", "Bite", "Swipe"])
+		for cname in [IdleName(), "Idle_2", clip_walk, clip_run, clip_graze, clip_attack]:
 			if cname != "" and anim.has_animation(cname):
 				anim.get_animation(cname).loop_mode = Animation.LOOP_LINEAR
 		if anim.has_animation("Death"):
@@ -306,6 +320,50 @@ func _set_cull_margin(n: Node, margin: float) -> void:
 		(n as MeshInstance3D).extra_cull_margin = margin
 	for c in n.get_children():
 		_set_cull_margin(c, margin)
+
+
+func _target_height() -> float:
+	match animal_type:
+		"deer":
+			return 1.55
+		"wolf":
+			return 0.95
+		"boar":
+			return 0.78
+		"bear":
+			return 1.85
+	return 1.5
+
+
+func _fit_scale(root: Node) -> float:
+	"""Масштаб модели так, чтобы её AABB по высоте совпал с целевой."""
+	var aabb := AABB()
+	var first := true
+	var stack: Array[Node] = [root]
+	while not stack.is_empty():
+		var n: Node = stack.pop_back()
+		var mi := n as MeshInstance3D
+		if mi != null and mi.mesh != null:
+			var b: AABB = mi.get_aabb()
+			var to_root: Transform3D = root.global_transform.affine_inverse() * mi.global_transform
+			var corners := PackedVector3Array()
+			for i in 8:
+				var c := b.get_endpoint(i)
+				corners.append(to_root * c)
+			var lb := AABB(corners[0], Vector3.ZERO)
+			for i in range(1, 8):
+				lb = lb.expand(corners[i])
+			if first:
+				aabb = lb
+				first = false
+			else:
+				aabb = aabb.merge(lb)
+		for c in n.get_children():
+			stack.append(c)
+	if first or aabb.size.y < 0.01:
+		return 1.0
+	var target := _target_height()
+	return target / aabb.size.y
 
 
 func _find_skeleton(n: Node) -> Skeleton3D:
@@ -907,24 +965,25 @@ func _face_movement(delta: float) -> void:
 func _update_animation(delta: float) -> void:
 	if anim == null:
 		return
-	var clip := "Idle"
+	var clip := anim_clip if anim_clip != "" else "Idle"
 	var hspeed := Vector2(velocity.x, velocity.z).length()
 	_rear_lock = maxf(0.0, _rear_lock - delta)
 	if _rear_lock > 0.0 and state != State.DEAD and anim.has_animation("Rear"):
 		clip = "Rear"
 	elif state == State.DEAD:
-		clip = "Death"
+		clip = "Death" if (anim != null and anim.has_animation("Death")) else clip
 	elif state == State.ATTACK and clip_attack != "":
 		clip = clip_attack
 	elif grazing and (state == State.FEED or state == State.WOUNDED) and clip_graze != "":
 		clip = clip_graze
 	elif hspeed > 5.0 or (state in [State.PANIC, State.HUNT] and hspeed > 3.0):
-		clip = clip_run
+		clip = clip_run if clip_run != "" else (clip_walk if clip_walk != "" else anim_clip)
 	elif hspeed > 0.4:
-		clip = clip_walk
+		clip = clip_walk if clip_walk != "" else (clip_run if clip_run != "" else anim_clip)
 	if clip != anim_clip:
 		anim_clip = clip
-		anim.play(clip, 0.18 if clip != "Death" else 0.08)
+		if anim.has_animation(clip):
+			anim.play(clip, 0.18 if clip != "Death" else 0.08)
 	if clip == clip_walk and clip_walk != "":
 		anim.speed_scale = clampf(hspeed / 1.6, 0.55, 1.7)
 	elif clip == clip_run and clip_run != "":
