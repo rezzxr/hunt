@@ -11,9 +11,9 @@ import bpy
 import bmesh
 from mathutils import Matrix, Vector
 
-from bg_common import (MODELS_DIR, add_sphere, apply_modifiers, assign_material, bake_color,
-                       clean_scene, export_glb, join_objects, new_object, proc_material,
-                       shade_auto, shade_smooth, smart_uv)
+from bg_common import (MODELS_DIR, add_cone, add_sphere, apply_modifiers, assign_material,
+                       bake_pbr, clean_scene, export_glb, fit_polys, join_objects, new_object,
+                       proc_material, shade_auto, shade_smooth, smart_uv)
 
 
 def _skin_graph(name: str, nodes: list, edges: list, mat, subsurf: int = 1) -> bpy.types.Object:
@@ -142,8 +142,8 @@ def gen_pine() -> str:
     parts.append(lap)
     parts.append(_blob("pine_tip", (0.0, 0.0, 3.52), (0.20, 0.20, 0.36), 0.0, 0.0, needles, 99))
     tree = join_objects(parts, "pine_tree")
-    smart_uv(tree)
-    bake_color(tree, MODELS_DIR, tex_size=256, prefix="pine_tree")
+    fit_polys(tree, 16000)
+    bake_pbr(tree, MODELS_DIR, tex_size=2048, prefix="pine_tree")
     path = os.path.join(MODELS_DIR, "pine_tree.glb")
     export_glb([tree], path)
     return path
@@ -203,8 +203,8 @@ def gen_birch() -> str:
                                math.radians(10.0), leaf, idx + 3))
             idx += 1
     tree = join_objects(parts, "birch_tree")
-    smart_uv(tree)
-    bake_color(tree, MODELS_DIR, tex_size=256, prefix="birch_tree")
+    fit_polys(tree, 16000)
+    bake_pbr(tree, MODELS_DIR, tex_size=2048, prefix="birch_tree")
     path = os.path.join(MODELS_DIR, "birch_tree.glb")
     export_glb([tree], path)
     return path
@@ -239,8 +239,8 @@ def gen_bush() -> str:
         assign_material(b, berry)
         parts.append(b)
     bush = join_objects(parts, "bush")
-    smart_uv(bush)
-    bake_color(bush, MODELS_DIR, tex_size=192, prefix="bush")
+    fit_polys(bush, 9000)
+    bake_pbr(bush, MODELS_DIR, tex_size=2048, prefix="bush")
     path = os.path.join(MODELS_DIR, "bush.glb")
     export_glb([bush], path)
     return path
@@ -346,15 +346,94 @@ def gen_rock() -> str:
     # плоские грани читаются лучше с shade_auto по углу
     shade_auto(rock, angle_deg=34.0)
     assign_material(rock, stone)
-    smart_uv(rock)
-    bake_color(rock, MODELS_DIR, tex_size=256, prefix="rock")
+    fit_polys(rock, 7000)
+    bake_pbr(rock, MODELS_DIR, tex_size=2048, prefix="rock")
     path = os.path.join(MODELS_DIR, "rock.glb")
     export_glb([rock], path)
     return path
 
 
+def gen_fallen_log() -> str:
+    """Поваленный мшистый ствол: изогнутый цилиндр + корни-ком + обломки ветвей + мховые подушечки."""
+    clean_scene()
+    rnd = random.Random(71)
+    bark = proc_material("log_bark", (0.22, 0.14, 0.075), (0.10, 0.065, 0.035),
+                         rough=0.93, noise_scale=7.0)
+    moss = proc_material("log_moss", (0.045, 0.13, 0.035), (0.12, 0.20, 0.06),
+                         rough=0.88, noise_scale=9.0)
+    rot = bmesh.new()
+    # изогнутый ствол вдоль X: три сегмента с плавным сужением
+    p0 = (-1.55, 0.17, 0.02)
+    p1 = (-0.2, 0.155, 0.14)
+    p2 = (0.9, 0.13, 0.08)
+    p3 = (1.62, 0.10, 0.05)
+    segs = [(p0, p1, 0.175, 0.15), (p1, p2, 0.15, 0.115), (p2, p3, 0.115, 0.075)]
+    for a0, b0, r0, r1 in segs:
+        n0 = Vector(a0)
+        n1 = Vector(b0)
+        add_cone(rot, n0, n1, r0, segs=14)
+        # конус не сужается до0 — второй конус-насадка для сужения
+        add_cone(rot, n1, n1 + (n1 - n0).normalized() * 0.02, r1, segs=14)
+    log = new_object("fallen_log", rot)
+    # корни-ком на левом торце
+    rbase = bmesh.new()
+    add_sphere(rbase, (-1.6, 0.17, 0.02), (0.30, 0.34, 0.30), segments=14, rings=9)
+    rootcl = new_object("log_rootball", rbase)
+    parts_root = [rootcl]
+    for k in range(5):
+        ang = k * (math.pi * 2.0 / 5.0) + 0.4
+        rb = bmesh.new()
+        base = Vector((-1.62, 0.17 + math.sin(ang) * 0.22, math.cos(ang) * 0.20))
+        tip = base + Vector((-0.42 - rnd.uniform(0.0, 0.2),
+                             math.sin(ang) * 0.30, math.cos(ang) * 0.28))
+        add_cone(rb, base, tip, 0.055, segs=8)
+        parts_root.append(new_object(f"log_root{k}", rb))
+    # обломки ветвей вверх
+    branch_specs = [((0.35, 0.24, 0.10), 0.62, 0.9),
+                    ((-0.7, 0.26, 0.12), -0.5, 0.75),
+                    ((1.05, 0.18, 0.07), 0.35, 0.6)]
+    for bi, (b0, lean, ln) in enumerate(branch_specs):
+        bb = bmesh.new()
+        base = Vector(b0)
+        tip = base + Vector((lean * 0.5, ln, lean * 0.35))
+        add_cone(bb, base, tip, 0.05, segs=8)
+        parts_root.append(new_object(f"log_branch{bi}", bb))
+    for o in parts_root:
+        shade_smooth(o)
+        assign_material(o, bark)
+    shade_smooth(log)
+    assign_material(log, bark)
+    _bark_displace(log, 0.05)
+    all_parts = [log] + parts_root
+    # мховые подушечки поверх ствола
+    for mi in range(7):
+        mx = rnd.uniform(-1.3, 1.3)
+        mz_top = 0.17 + 0.14 - abs(mx) * 0.03
+        mb = bmesh.new()
+        add_sphere(mb, (mx, rnd.uniform(-0.07, 0.07), mz_top),
+                   (rnd.uniform(0.14, 0.26), rnd.uniform(0.10, 0.18), rnd.uniform(0.045, 0.075)),
+                   segments=12, rings=7)
+        mo = new_object(f"log_moss{mi}", mb)
+        tex = bpy.data.textures.new(f"log_moss_tex{mi}", "CLOUDS")
+        tex.noise_scale = 0.2
+        mod = mo.modifiers.new("moss_dis", "DISPLACE")
+        mod.texture = tex
+        mod.strength = 0.08
+        mod.texture_coords = "LOCAL"
+        apply_modifiers(mo)
+        shade_smooth(mo)
+        assign_material(mo, moss)
+        all_parts.append(mo)
+    joined = join_objects(all_parts, "fallen_log")
+    fit_polys(joined, 13000)
+    bake_pbr(joined, MODELS_DIR, tex_size=2048, prefix="fallen_log")
+    path = os.path.join(MODELS_DIR, "fallen_log.glb")
+    export_glb([joined], path)
+    return path
+
+
 def main() -> None:
-    for fn in (gen_pine, gen_birch, gen_bush, gen_rock):
+    for fn in (gen_pine, gen_birch, gen_bush, gen_rock, gen_fallen_log):
         p = fn()
         print("OK", p, os.path.getsize(p))
 

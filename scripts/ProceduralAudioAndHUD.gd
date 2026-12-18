@@ -50,6 +50,8 @@ var card_t := 0.0
 var mark_info := ""
 var pcm_roar: PackedVector2Array
 var pcm_howl: PackedVector2Array
+var pcm_snort: PackedVector2Array
+var pcm_grunt: PackedVector2Array
 var pcm_call: PackedVector2Array
 var pcm_thump: PackedVector2Array
 
@@ -347,6 +349,8 @@ func _synth_all() -> void:
 	pcm_chime = _synth_chime()
 	pcm_roar = _synth_roar()
 	pcm_howl = _synth_howl()
+	pcm_snort = _synth_snort()
+	pcm_grunt = _synth_grunt()
 	pcm_call = _synth_call()
 	pcm_thump = _synth_thump()
 	for i in 5:
@@ -543,6 +547,53 @@ func _synth_howl() -> PackedVector2Array:
 	return _vec_from_mono(mono, 0.96, 70)
 
 
+func _synth_snort() -> PackedVector2Array:
+	"""Оленье фырканье: серия коротких резких выдохов через нос."""
+	var dur := 0.75
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var lp := 0.0
+	var r := RandomNumberGenerator.new()
+	r.seed = 4211
+	for i in n:
+		var t := float(i) / mix_rate
+		var burst_t := fposmod(t, 0.24)
+		var burst_idx := int(t / 0.24)
+		var burst_gain := 1.0
+		if burst_idx >= 4:
+			burst_gain = 0.0
+		var w := r.randf_range(-1.0, 1.0)
+		lp += (w - lp) * 0.35
+		var hp := w - lp
+		var env := clampf(burst_t / 0.008, 0.0, 1.0) * exp(-burst_t / 0.075) * burst_gain
+		var body := sin(TAU * (430.0 - burst_idx * 40.0) * t) * 0.5
+		mono[i] = (hp * 0.9 + body) * env * 0.8
+	return _vec_from_mono(mono, 0.9, 55)
+
+
+func _synth_grunt() -> PackedVector2Array:
+	"""Кабанье хрюканье-рычание с быстрым вибрато."""
+	var dur := 0.9
+	var n := int(dur * mix_rate)
+	var mono := PackedFloat32Array()
+	mono.resize(n)
+	var ph := 0.0
+	var lp := 0.0
+	var r := RandomNumberGenerator.new()
+	r.seed = 5133
+	for i in n:
+		var t := float(i) / mix_rate
+		var shape := clampf(t / 0.06, 0.0, 1.0) * exp(-t / 0.5)
+		var f := 145.0 + 42.0 * sin(TAU * 8.0 * t) - 30.0 * clampf(t / 0.8, 0.0, 1.0)
+		ph += TAU * f / mix_rate
+		var w := r.randf_range(-1.0, 1.0)
+		lp += (w - lp) * 0.08
+		var growl := sin(ph) * 0.8 + sin(ph * 2.03) * 0.3 + lp * 0.55
+		mono[i] = growl * shape * 0.8
+	return _vec_from_mono(mono, 0.97, 50)
+
+
 func _synth_call() -> PackedVector2Array:
 	"""Охотничий манок: зов оленя — свист с вибрато в три тяга."""
 	var dur := 1.5
@@ -707,6 +758,10 @@ func on_animal_sound(kind: String) -> void:
 			_play_pcm(pcm_roar, -4.0)
 		"wolf_howl":
 			_play_pcm(pcm_howl, -9.0)
+		"deer_snort":
+			_play_pcm(pcm_snort, -8.0)
+		"boar_grunt":
+			_play_pcm(pcm_grunt, -7.0)
 		"player_hit":
 			_play_pcm(pcm_thump, -3.0)
 

@@ -213,6 +213,268 @@ def bake_color(ob: bpy.types.Object, out_dir: str, tex_size: int = 256, prefix: 
     return saved
 
 
+def add_surface_detail(mat: bpy.types.Material, scale: float = 45.0, strength: float = 0.35,
+                       bump_dist: float = 0.015, rough_lo: float = 0.55,
+                       rough_hi: float = 0.95, rough_scale: float = 14.0) -> None:
+    """Шумовой рельеф (шерсть/кора/мех) в Normal + вариация шероховатости в Roughness."""
+    nt = mat.node_tree
+    nodes = nt.nodes
+    links = nt.links
+    bsdf = next(n for n in nodes if n.type == "BSDF_PRINCIPLED")
+    texco = next((n for n in nodes if n.type == "TEX_COORD"), None)
+    if texco is None:
+        texco = nodes.new("ShaderNodeTexCoord")
+        texco.location = (-900.0, 0.0)
+    noise = nodes.new("ShaderNodeTexNoise")
+    noise.inputs["Scale"].default_value = scale
+    noise.inputs["Detail"].default_value = 10.0
+    noise.inputs["Roughness"].default_value = 0.72
+    noise.location = (-620.0, -260.0)
+    links.new(texco.outputs["Object"], noise.inputs["Vector"])
+    bump = nodes.new("ShaderNodeBump")
+    bump.inputs["Strength"].default_value = strength
+    bump.inputs["Distance"].default_value = bump_dist
+    bump.location = (-320.0, -260.0)
+    links.new(noise.outputs["Fac"], bump.inputs["Height"])
+    links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
+    rnoise = nodes.new("ShaderNodeTexNoise")
+    rnoise.inputs["Scale"].default_value = rough_scale
+    rnoise.inputs["Detail"].default_value = 6.0
+    rnoise.location = (-620.0, -520.0)
+    links.new(texco.outputs["Object"], rnoise.inputs["Vector"])
+    rramp = nodes.new("ShaderNodeValToRGB")
+    rramp.location = (-420.0, -520.0)
+    rramp.color_ramp.elements[0].color = (rough_lo, rough_lo, rough_lo, 1.0)
+    rramp.color_ramp.elements[1].color = (rough_hi, rough_hi, rough_hi, 1.0)
+    links.new(rnoise.outputs["Fac"], rramp.inputs["Fac"])
+    links.new(rramp.outputs["Color"], bsdf.inputs["Roughness"])
+
+
+def voxel_sculpt(ob: bpy.types.Object, voxel: float, muscle_scale: float = 0.32,
+                 muscle_strength: float = 0.014, fur_scale: float = 0.045,
+                 fur_strength: float = 0.0045) -> None:
+    """SKIN-тело → VOXEL REMESH (детальный скульпт-канвас) → DISPLACE мышцы + шерсть."""
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    ob.data.remesh_voxel_size = voxel
+    ob.data.remesh_voxel_adaptivity = 0.0
+    bpy.ops.object.voxel_remesh()
+    for i, (tname, ttype, nscale, strength) in enumerate((
+            (f"{ob.name}_muscle", "CLOUDS", muscle_scale, muscle_strength),
+            (f"{ob.name}_fur", "CLOUDS", fur_scale, fur_strength),
+            (f"{ob.name}_folds", "VORONOI", 0.18, muscle_strength * 0.55))):
+        tex = bpy.data.textures.new(tname, ttype)
+        tex.noise_scale = nscale
+        if hasattr(tex, "noise_depth"):
+            tex.noise_depth = 3
+        mod = ob.modifiers.new(tname, "DISPLACE")
+        mod.texture = tex
+        mod.strength = strength
+        mod.mid_level = 0.5
+        mod.direction = "NORMAL"
+        apply_modifiers(ob)
+    smooth = ob.modifiers.new("Polish", "SMOOTH")
+    smooth.factor = 0.55
+    smooth.iterations = 2
+    apply_modifiers(ob)
+    shade_smooth(ob)
+
+
+def fit_polys(ob: bpy.types.Object, target: int) -> int:
+    """Подогнать число полигонов под бюджет 12k-20k: итеративная декимация сверху вниз.
+
+    COLLAPSE-отношение Blender нелинейно (k(r) > r), поэтому идём консервативными
+    шагами ratio = target/polys до попадания в полосу target*1.02.
+    """
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    for _step in range(14):
+        polys = len(ob.data.polygons)
+        if polys <= int(target * 1.02):
+            break
+        ratio = min(0.98, max(0.02, float(target) / float(polys)))
+        mod = ob.modifiers.new("Fit", "DECIMATE")
+        mod.decimate_type = "COLLAPSE"
+        mod.ratio = ratio
+        try:
+            bpy.ops.object.modifier_apply(modifier="Fit")
+        except RuntimeError as exc:
+            print("FIT_FAIL", ob.name, exc, flush=True)
+            break
+    return len(ob.data.polygons)
+
+
+def add_spike(bm: bmesh.types.BMesh, base, direction, length: float, width: float,
+              sides: int = 3) -> None:
+    """Пирамидальный волос/щетина-карта: закрытый конус из основания в направлении."""
+    axis: Vector = Vector(direction).normalized()
+    up: Vector = Vector((0.0, 0.0, 1.0))
+    if abs(axis.dot(up)) > 0.95:
+        up = Vector((1.0, 0.0, 0.0))
+    x: Vector = axis.cross(up).normalized()
+    y: Vector = axis.cross(x).normalized()
+    b: Vector = Vector(base)
+    ring: list = []
+    for i in range(sides):
+        ang: float = 2.0 * math.pi * i / sides
+        off: Vector = (x * math.cos(ang) + y * math.sin(ang)) * width
+        ring.append(bm.verts.new(b + off * 0.55))
+    tip = bm.verts.new(b + axis * length)
+    for i in range(sides):
+        j: int = (i + 1) % sides
+        bm.faces.new((ring[i], ring[j], tip))
+    try:
+        bm.faces.new(tuple(reversed(ring)))
+    except ValueError:
+        pass
+
+
+def bake_pbr(ob: bpy.types.Object, out_dir: str, tex_size: int = 2048, prefix: str = "",
+             passes: tuple = ("COLOR", "NORMAL", "ROUGHNESS", "AO")) -> list:
+    """Запечь PBR-набор (Albedo/Normal/Roughness×AO) без теней, чистый COLOR.
+
+    Все проходы запекаются ДО подключения картинок к шейдеру, затем узлы
+    соединяются: Base Color ← albedo, Normal ← normal map, Roughness ← rough*ao.
+    """
+    if not prefix:
+        prefix = ob.name
+    os.makedirs(out_dir, exist_ok=True)
+    slots = []
+    seen: set = set()
+    for slot in ob.material_slots:
+        mat = slot.material
+        if mat is not None and mat.name not in seen:
+            seen.add(mat.name)
+            slots.append(mat)
+    if not slots:
+        return []
+    # временные картинки-цели для каждого прохода
+    targets: dict = {}
+    for kind in passes:
+        for mat in slots:
+            nt = mat.node_tree
+            img = bpy.data.images.new(f"{prefix}_{mat.name}_{kind.lower()}_bake",
+                                      tex_size, tex_size, alpha=(kind == "COLOR"))
+            node = nt.nodes.new("ShaderNodeTexImage")
+            node.image = img
+            node.select = True
+            nt.nodes.active = node
+            targets[(mat.name, kind)] = (img, node)
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    # свежая UV-развёртка перед бейком (decimate/join может оставить её неактивной)
+    smart_uv(ob, angle_deg=66.0, margin=0.08)
+    bpy.ops.object.select_all(action="DESELECT")
+    ob.select_set(True)
+    bpy.context.view_layer.objects.active = ob
+    saved: list = []
+    for kind in passes:
+        for mat in slots:
+            _img, node = targets[(mat.name, kind)]
+            nt = mat.node_tree
+            nt.nodes.active = node
+            for n in nt.nodes:
+                n.select = (n is node)
+        if kind == "COLOR":
+            bpy.ops.object.bake(type="DIFFUSE", pass_filter={"COLOR"}, margin=16,
+                                use_clear=True, use_selected_to_active=False,
+                                use_split_materials=False)
+        elif kind == "NORMAL":
+            bpy.ops.object.bake(type="NORMAL", margin=16, use_clear=True,
+                                use_selected_to_active=False, use_split_materials=False)
+        elif kind == "ROUGHNESS":
+            bpy.ops.object.bake(type="ROUGHNESS", margin=16, use_clear=True,
+                                use_selected_to_active=False, use_split_materials=False)
+        else:
+            bpy.ops.object.bake(type="AO", margin=16, use_clear=True,
+                                use_selected_to_active=False, use_split_materials=False)
+    import numpy as np
+    for mat in slots:
+        nt = mat.node_tree
+        bsdf = next(n for n in nt.nodes if n.type == "BSDF_PRINCIPLED")
+        col_img = None
+        nrm_img = None
+        rgh_img = None
+        for kind in passes:
+            img, node = targets[(mat.name, kind)]
+            path = os.path.join(out_dir, f"{prefix}_{mat.name}_{kind.lower()}.png")
+            if kind == "COLOR":
+                img.filepath_raw = path
+                img.file_format = "PNG"
+                img.save()
+                col_img = img
+                saved.append(path)
+            elif kind == "NORMAL":
+                img.filepath_raw = path
+                img.file_format = "PNG"
+                img.save()
+                nrm_img = img
+                saved.append(path)
+            elif kind == "ROUGHNESS":
+                rgh_img = img
+            elif kind == "AO":
+                if rgh_img is not None:
+                    w, h = rgh_img.size
+                    rg = np.empty(w * h * 4, dtype=np.float32)
+                    ao = np.empty(w * h * 4, dtype=np.float32)
+                    rgh_img.pixels.foreach_get(rg)
+                    img.pixels.foreach_get(ao)
+                    rg = rg.reshape(h, w, 4)
+                    ao = ao.reshape(h, w, 4)
+                    rg[..., 0:3] *= ao[..., 0:3]
+                    rg[..., 3] = 1.0
+                    comb = bpy.data.images.new(f"{prefix}_{mat.name}_rgh", w, h, alpha=False)
+                    comb.pixels.foreach_set(np.ascontiguousarray(rg, dtype=np.float32).ravel())
+                    rpath = os.path.join(out_dir, f"{prefix}_{mat.name}_rgh.png")
+                    comb.filepath_raw = rpath
+                    comb.file_format = "PNG"
+                    comb.save()
+                    rgh_img = comb
+                    saved.append(rpath)
+        # подключение к шейдеру
+        for link in list(bsdf.inputs["Base Color"].links):
+            nt.links.remove(link)
+        for link in list(bsdf.inputs["Normal"].links):
+            nt.links.remove(link)
+        for link in list(bsdf.inputs["Roughness"].links):
+            nt.links.remove(link)
+        if col_img is not None:
+            cnode = nt.nodes.new("ShaderNodeTexImage")
+            cnode.image = col_img
+            cnode.location = (-340.0, 240.0)
+            nt.links.new(cnode.outputs["Color"], bsdf.inputs["Base Color"])
+        if nrm_img is not None:
+            nnode = nt.nodes.new("ShaderNodeTexImage")
+            nnode.image = nrm_img
+            nnode.location = (-560.0, -60.0)
+            nmap = nt.nodes.new("ShaderNodeNormalMap")
+            nmap.location = (-300.0, -60.0)
+            nt.links.new(nnode.outputs["Color"], nmap.inputs["Color"])
+            nt.links.new(nmap.outputs["Normal"], bsdf.inputs["Normal"])
+        if rgh_img is not None:
+            rnode = nt.nodes.new("ShaderNodeTexImage")
+            rnode.image = rgh_img
+            rnode.location = (-340.0, -320.0)
+            nt.links.new(rnode.outputs["Color"], bsdf.inputs["Roughness"])
+        # чистка временных узлов-целей
+        for kind in passes:
+            _img, node = targets[(mat.name, kind)]
+            nt.nodes.remove(node)
+        # временные изображения без ссылок — убрать из bpy.data
+        for kind in ("ROUGHNESS", "AO"):
+            if (mat.name, kind) in targets:
+                img0, _n0 = targets[(mat.name, kind)]
+                if img0 != rgh_img:
+                    try:
+                        bpy.data.images.remove(img0)
+                    except (ReferenceError, RuntimeError):
+                        pass
+    return saved
+
+
 def export_glb(objects: list, path: str, animations: bool = False) -> None:
     bpy.ops.object.select_all(action="DESELECT")
     for ob in objects:

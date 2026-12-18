@@ -10,8 +10,8 @@ import bpy
 import bmesh
 
 from bg_common import (MODELS_DIR, add_box, add_cylinder, add_sphere, apply_modifiers,
-                       assign_material, bake_color, clean_scene, export_glb, join_objects,
-                       new_object, proc_material, shade_auto, smart_uv)
+                       assign_material, bake_pbr, clean_scene, export_glb, fit_polys,
+                       join_objects, new_object, proc_material, shade_auto, smart_uv)
 
 
 def _walnut_material() -> bpy.types.Material:
@@ -147,8 +147,11 @@ def main() -> None:
     assign_material(casing, brass)
     bolt.parent = rifle
     casing.parent = rifle
-    smart_uv(rifle, angle_deg=60.0, margin=0.08)
-    bake_color(rifle, MODELS_DIR, tex_size=256, prefix="rifle")
+    # отдельные островные UV для узла затвора и гильзы + общий запек 2048
+    smart_uv(bolt, angle_deg=60.0, margin=0.08)
+    smart_uv(casing, angle_deg=60.0, margin=0.08)
+    fit_polys(rifle, 14000)
+    bake_pbr(rifle, MODELS_DIR, tex_size=2048, prefix="rifle")
     path = os.path.join(MODELS_DIR, "rifle.glb")
     export_glb([rifle, bolt, casing], path)
     print("OK", path, os.path.getsize(path))

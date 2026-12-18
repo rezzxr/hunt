@@ -18,6 +18,7 @@ const PineScene := preload("res://assets/models/pine_tree.glb")
 const BirchScene := preload("res://assets/models/birch_tree.glb")
 const BushScene := preload("res://assets/models/bush.glb")
 const RockScene := preload("res://assets/models/rock.glb")
+const FallenLogScene := preload("res://assets/models/fallen_log.glb")
 
 # ---------------------------------------------------------------- статик-поле высот
 static var _hills: FastNoiseLite = null
@@ -273,6 +274,29 @@ func _build_environment() -> void:
 	env.fog_density = 0.006
 	env.fog_sky_affect = 0.35
 
+	# полноценный Forward+ GI: SDFGI с окузией и отражения SSR
+	env.sdfgi_enabled = true
+	env.sdfgi_use_occlusion = true
+	env.sdfgi_bounce_feedback = 0.6
+	env.sdfgi_cascades = 4
+	env.sdfgi_min_cell_size = 0.25
+	env.sdfgi_max_distance = 220.0
+
+	env.ssr_enabled = true
+	env.ssr_max_steps = 32
+	env.ssr_fade_in = 0.15
+	env.ssr_fade_out = 2.5
+	env.ssr_depth_tolerance = 0.5
+
+	# объёмный туман в лучах солнца сквозь кроны
+	env.volumetric_fog_enabled = true
+	env.volumetric_fog_density = 0.014
+	env.volumetric_fog_length = 170.0
+	env.volumetric_fog_gi_inject = 0.85
+	env.volumetric_fog_anisotropy = 0.85
+	env.volumetric_fog_ambient_inject = 0.12
+	env.volumetric_fog_sky_affect = 0.4
+
 	env.tonemap_mode = Environment.TONE_MAPPER_ACES
 	env.tonemap_exposure = 1.0
 	env.tonemap_white = 1.0
@@ -299,7 +323,7 @@ func _build_light() -> void:
 	sun.light_color = Color(1.0, 0.97, 0.9)
 	sun.light_energy = 1.4
 	sun.shadow_enabled = true
-	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS
 	sun.directional_shadow_max_distance = 200.0
 	sun.directional_shadow_split_1 = 0.06
 	sun.directional_shadow_split_2 = 0.16
@@ -634,7 +658,7 @@ func _build_grass() -> ArrayMesh:
 
 
 func _collect_tree_candidates() -> Array:
-	"""1200-1500 деревьев: плотная сетка + добор, дедуп через пространственную сетку."""
+	"""1500-1800 деревьев: плотная сетка + добор, дедуп через пространственную сетку."""
 	var cand: Array = []
 	var cells: Dictionary = {}
 	var half := WORLD_SIZE * 0.5 - 14.0
@@ -664,11 +688,11 @@ func _collect_tree_candidates() -> Array:
 						cells[key] = true
 			x += 10.0
 		z += 10.0
-	if cand.size() < 1200:
+	if cand.size() < 1500:
 		var z2 := -half
-		while z2 <= half and cand.size() < 1500:
+		while z2 <= half and cand.size() < 1800:
 			var x2 := -half
-			while x2 <= half and cand.size() < 1500:
+			while x2 <= half and cand.size() < 1800:
 				var fx2 := x2 + _grass_rng.randf_range(-4.0, 4.0)
 				var fz2 := z2 + _grass_rng.randf_range(-4.0, 4.0)
 				var f2: float = _forest.get_noise_2d(fx2, fz2)
@@ -698,7 +722,7 @@ func _collect_tree_candidates() -> Array:
 
 
 func _collect_bush_candidates() -> Array:
-	"""1100-1300 кустов подлеска (дедуп по сетке)."""
+	"""2400-2600 кустов подлеска (дедуп по сетке)."""
 	var cand: Array = []
 	var cells: Dictionary = {}
 	var half := WORLD_SIZE * 0.5 - 18.0
@@ -726,13 +750,13 @@ func _collect_bush_candidates() -> Array:
 					if not dup:
 						cand.append([bx, bz, bh])
 						cells[key] = true
-			x += 6.0
-		z += 6.0
-	if cand.size() < 1100:
+			x += 5.0
+		z += 5.0
+	if cand.size() < 2400:
 		var z2 := -half
-		while z2 <= half and cand.size() < 1300:
+		while z2 <= half and cand.size() < 2600:
 			var x2 := -half
-			while x2 <= half and cand.size() < 1300:
+			while x2 <= half and cand.size() < 2600:
 				var bx2 := x2 + _grass_rng.randf_range(-2.5, 2.5)
 				var bz2 := z2 + _grass_rng.randf_range(-2.5, 2.5)
 				var bf2: float = _forest.get_noise_2d(bx2, bz2)
@@ -876,6 +900,31 @@ func _build_vegetation() -> void:
 		_add_rock_collider(rxf, rs)
 	_make_multimesh(rock_mesh, rock_tf, [], false)
 
+	# поваленные мшистые стволы в тени леса
+	var log_mesh := _glb_mesh(FallenLogScene, "fallen_log")
+	var log_tf: Array = []
+	var log_tries := 0
+	while log_tf.size() < 42 and log_tries < 6000:
+		log_tries += 1
+		var lx := _grass_rng.randf_range(-460.0, 460.0)
+		var lz := _grass_rng.randf_range(-460.0, 460.0)
+		var lf: float = _forest.get_noise_2d(lx, lz)
+		if lf < -0.05:
+			continue
+		var lh := height_at(lx, lz)
+		if lh < WATER_LEVEL + 0.8 or lh > 26.0:
+			continue
+		var ln := normal_at(lx, lz)
+		if ln.y < 0.8:
+			continue
+		if sqrt(lx * lx + lz * lz) < 16.0:
+			continue
+		var ls := _grass_rng.randf_range(0.8, 1.5)
+		var lyaw := _grass_rng.randf_range(0.0, TAU)
+		var lb := Basis(Vector3.UP, lyaw) * Basis.from_scale(Vector3(ls, ls, ls))
+		log_tf.append(Transform3D(lb, Vector3(lx, lh - 0.05, lz)))
+	_make_multimesh(log_mesh, log_tf, [], false, 60.0)
+
 	_build_grass_carpet()
 
 
@@ -941,6 +990,8 @@ uniform float wind_strength = 1.0;
 uniform vec3 flatten_pos = vec3(0.0, -9999.0, 0.0);
 uniform float flatten_radius = 0.0;
 uniform float flatten_strength = 0.0;
+uniform vec3 trample_pos[12];
+uniform float trample_r[12];
 void vertex() {
 	vec3 wp = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
 	float flex = COLOR.a;
@@ -963,6 +1014,22 @@ void vertex() {
 			wp.xz += (away / al) * w * rel * 0.6;
 		}
 	}
+	for (int i = 0; i < 12; i++) {
+		float rr = trample_r[i];
+		if (rr > 0.01) {
+			float td = length(iorigin.xz - trample_pos[i].xz);
+			float tw = 1.0 - smoothstep(rr * 0.4, max(rr, 0.01), td);
+			if (tw > 0.003) {
+				float rel2 = max(wp.y - iorigin.y, 0.0);
+				wp.y = iorigin.y + rel2 * mix(1.0, 0.05, tw);
+				vec2 taway = iorigin.xz - trample_pos[i].xz;
+				float tal = length(taway);
+				if (tal > 0.0001) {
+					wp.xz += (taway / tal) * tw * rel2 * 0.55;
+				}
+			}
+		}
+	}
 	VERTEX = (inverse(MODEL_MATRIX) * vec4(wp, 1.0)).xyz;
 }
 void fragment() {
@@ -974,14 +1041,19 @@ void fragment() {
 }
 """
 	grass_mat.shader = gsh
+	for ti in 12:
+		trample_pos.append(Vector3(0.0, -9999.0, 0.0))
+		trample_r.append(0.0)
+	grass_mat.set_shader_parameter("trample_pos", trample_pos)
+	grass_mat.set_shader_parameter("trample_r", trample_r)
 	wind_mats.append(grass_mat)
 	grass_mesh = _build_grass()
 	grass_mesh.surface_set_material(0, grass_mat)
 	grass_mm = MultiMeshInstance3D.new()
 	grass_mm.name = "GrassCarpet"
 	grass_mm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
-	grass_mm.visibility_range_end = 45.0
-	grass_mm.visibility_range_end_margin = 8.0
+	grass_mm.visibility_range_end = 55.0
+	grass_mm.visibility_range_end_margin = 10.0
 	grass_mm.visibility_range_fade_mode = GeometryInstance3D.VISIBILITY_RANGE_FADE_SELF
 	add_child(grass_mm)
 	grass_ready = true
@@ -994,9 +1066,9 @@ func refill_grass(center: Vector3) -> void:
 	grass_center = center
 	var tf: Array = []
 	var tint: Array = []
-	var radius := 42.0
+	var radius := 48.0
 	var attempts := 0
-	while tf.size() < 7000 and attempts < 30000:
+	while tf.size() < 9000 and attempts < 42000:
 		attempts += 1
 		var ang := _grass_rng.randf_range(0.0, TAU)
 		var dist := sqrt(_grass_rng.randf_range(0.0, 1.0)) * radius
@@ -1023,6 +1095,22 @@ func refill_grass(center: Vector3) -> void:
 		mm.set_instance_transform(i, tf[i])
 		mm.set_instance_color(i, tint[i])
 	grass_mm.multimesh = mm
+
+
+var trample_pos := PackedVector3Array()
+var trample_r := PackedFloat32Array()
+var trample_cursor := 0
+
+
+func add_trample(pos: Vector3, radius: float) -> void:
+	"""Топот зверя:12-точечный кольцевой буфер примятой травы."""
+	if grass_mat == null or trample_pos.size() < 12:
+		return
+	trample_pos[trample_cursor] = pos
+	trample_r[trample_cursor] = radius
+	trample_cursor = (trample_cursor + 1) % 12
+	grass_mat.set_shader_parameter("trample_pos", trample_pos)
+	grass_mat.set_shader_parameter("trample_r", trample_r)
 
 
 func set_grass_flatten(pos: Vector3, radius: float, strength: float) -> void:
